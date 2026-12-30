@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>QQQ Scalper — Mission Control (Mockup)</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: #0b0e1a; color: #e8ebf7;
+    font-family: -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  .wrap { max-width: 1400px; margin: 0 auto; padding: 24px; }
+  header { margin-bottom: 20px; }
+  .title-row { display: flex; align-items: center; gap: 10px; }
+  .live-dot {
+    width: 10px; height: 10px; border-radius: 50%; background: #1baf7a;
+    box-shadow: 0 0 8px #1baf7a;
+  }
+  h1 { font-size: 20px; margin: 0; }
+  .badge-mock {
+    background: #2a2010; color: #eda100; border: 1px solid #eda100;
+    font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 6px;
+    text-transform: uppercase; letter-spacing: .04em;
+  }
+  .updated { color: #5c6690; font-size: 12px; margin-top: 4px; }
+  .section {
+    font-size: 13px; text-transform: uppercase; letter-spacing: .05em;
+    color: #8d97c7; margin: 24px 0 10px; font-weight: 700;
+  }
+  .panel {
+    background: #11152a; border: 1px solid #1d2240; border-radius: 12px;
+    padding: 18px;
+  }
+  .panel h3 { margin: 0 0 12px; font-size: 12.5px; text-transform: uppercase;
+    letter-spacing: .05em; color: #8d97c7; font-weight: 700; }
+  .account-grid, .claude-grid { display: grid; grid-template-columns: repeat(4, 1fr);
+    gap: 14px; margin-bottom: 20px; }
+  .acc-tile { padding: 2px 4px; }
+  .acc-tile .k { color: #8d97c7; font-size: 11px; text-transform: uppercase;
+    letter-spacing: .04em; margin-bottom: 6px; }
+  .acc-tile .v { font-size: 24px; font-weight: 800; font-variant-numeric: tabular-nums; }
+  .acc-tile .v.balance { color: #f3f5ff; }
+  .acc-tile .v.deposit { color: #4c8dff; }
+  .acc-tile .v.withdraw { color: #eda100; }
+  .acc-tile .v.profit { color: #1baf7a; }
+  .acc-tile .sub { color: #5c6690; font-size: 11px; margin-top: 3px; }
+  .claude-tile .v.calls, .claude-tile .v.cost { color: #c98bf0; }
+  .claude-tile .cap-bar { height: 6px; background: rgba(255,255,255,0.08);
+    border-radius: 4px; overflow: hidden; margin-top: 8px; }
+  .claude-tile .cap-fill { height: 100%; border-radius: 4px; }
+  .grid-top { display: grid; grid-template-columns: 1fr 2fr 1fr; gap: 16px; }
+  .grid-mid { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 16px; margin-top: 16px; }
+  .info-list > div { display: flex; justify-content: space-between;
+    padding: 6px 0; border-bottom: 1px solid #1d2240; font-size: 13px; }
+  .info-list .k { color: #8d97c7; }
+  .info-list .v { font-weight: 600; }
+  .stage-label { color: #5c6690; font-size: 11px; text-transform: uppercase;
+    letter-spacing: .06em; margin: 18px 0 8px; }
+  .agents-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+  .agent-card { background: #11152a; border: 1px solid #1d2240;
+    border-left: 3px solid var(--agent-color, #4c8dff); border-radius: 10px;
+    padding: 12px 14px; }
+  .agent-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+  .agent-badge { font-size: 10px; font-weight: 800; color: #0b0e1a;
+    padding: 2px 6px; border-radius: 5px; }
+  .agent-name { font-weight: 700; font-size: 13px; flex: 1; }
+  .status-chip { font-size: 11px; color: #8d97c7; display: flex; align-items: center; gap: 5px; }
+  .status-dot { width: 7px; height: 7px; border-radius: 50%; }
+  .status-dot.pulse { animation: pulse 1.6s infinite; }
+  @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.35} }
+  .agent-task { font-size: 12.5px; color: #c7cce8; margin-bottom: 4px; }
+  .agent-meta { font-size: 11.5px; color: #5c6690; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th { text-align: left; color: #8d97c7; font-weight: 600; padding: 8px;
+    border-bottom: 1px solid #1d2240; text-transform: uppercase; font-size: 10.5px; }
+  td { padding: 8px; border-bottom: 1px solid #161a33; }
+  .mono { font-variant-numeric: tabular-nums; }
+  .muted { color: #5c6690; }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="title-row">
+        <span class="live-dot"></span>
+        <h1>QQQ Scalper — Mission Control</h1>
+        <span class="badge-mock">MOCKUP · sample data</span>
+      </div>
+      <div class="updated">auto-refreshing every 5s (label only — no live reader process wired up yet, see README) &middot; last rendered at page load</div>
+    </header>
+
+    <h2 class="section">Account <span style="text-transform:none;letter-spacing:0;color:#5c6690;font-weight:500">— pulled read-only from Tastytrade (get_balances / get_history) · no transfers possible from this system</span></h2>
+    <div class="panel account-grid">
+      <div class="acc-tile">
+        <div class="k">Total Balance</div>
+        <div class="v balance">$642.00</div>
+        <div class="sub">live account net liq</div>
+      </div>
+      <div class="acc-tile">
+        <div class="k">Deposited</div>
+        <div class="v deposit">$500.00</div>
+        <div class="sub">lifetime, from transaction history</div>
+      </div>
+      <div class="acc-tile">
+        <div class="k">Withdrawn</div>
+        <div class="v withdraw">$0.00</div>
+        <div class="sub">lifetime, from transaction history</div>
+      </div>
+      <div class="acc-tile">
+        <div class="k">Net Profit</div>
+        <div class="v profit">+$142.00</div>
+        <div class="sub">balance − deposits + withdrawals</div>
+      </div>
+    </div>
+
+    <h2 class="section">Claude AI Cost <span style="text-transform:none;letter-spacing:0;color:#5c6690;font-weight:500">— pulled from brain_state.json (claude_calls_today / claude_cost_usd_today) · resets at midnight</span></h2>
+    <div class="panel claude-grid">
+      <div class="acc-tile claude-tile">
+        <div class="k">Calls Today</div>
+        <div class="v calls">7</div>
+        <div class="sub">of 30/day hard cap</div>
+        <div class="cap-bar"><div class="cap-fill" style="width:23%;background:#c98bf0"></div></div>
+      </div>
+      <div class="acc-tile claude-tile">
+        <div class="k">Est. Cost Today</div>
+        <div class="v cost">$0.14</div>
+        <div class="sub">of $5.00/day hard cap</div>
+        <div class="cap-bar"><div class="cap-fill" style="width:3%;background:#c98bf0"></div></div>
+      </div>
+      <div class="acc-tile claude-tile">
+        <div class="k">Avg Cost / Call</div>
+        <div class="v" style="color:#f3f5ff">$0.020</div>
+        <div class="sub">sonnet, ~200 max tokens/call</div>
+      </div>
+      <div class="acc-tile claude-tile">
+        <div class="k">Budget Status</div>
+        <div class="v" style="color:#1baf7a; font-size:20px">OK — trading</div>
+        <div class="sub">falls back to deterministic-only if either cap hits</div>
+      </div>
+    </div>
+
+    <div class="grid-top">
+      <div class="panel">
+        <h3>Pipeline Status</h3>
+        <div class="info-list">
+          <div><div class="k">Passed</div><div class="v" style="color:#1baf7a">6</div></div>
+          <div><div class="k">Idle</div><div class="v" style="color:#4c8dff">2</div></div>
+          <div><div class="k">Blocked</div><div class="v" style="color:#eda100">1</div></div>
+          <div><div class="k">Error</div><div class="v" style="color:#e34948">0</div></div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h3>Day P&amp;L / Entry Latency</h3>
+        <div style="display:flex;gap:28px;margin-bottom:10px">
+          <div><div style="font-size:22px;font-weight:800;color:#1baf7a">+$42.00</div><div class="muted" style="font-size:11px">Day P&amp;L</div></div>
+          <div><div style="font-size:22px;font-weight:800">1.8 s</div><div class="muted" style="font-size:11px">Avg entry decision latency</div></div>
+        </div>
+        <div class="muted" style="font-size:12px">Equity curve + entry latency chart render here in the full dashboard build.</div>
+      </div>
+
+      <div class="panel">
+        <h3>System</h3>
+        <div class="info-list">
+          <div><div class="k">Kill switch</div><div class="v" style="color:#1baf7a">Clear</div></div>
+          <div><div class="k">Open positions</div><div class="v">1</div></div>
+          <div><div class="k">Agents active</div><div class="v">10/10</div></div>
+          <div><div class="k">Symbols watched</div><div class="v">QQQ</div></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="grid-mid">
+      <div class="panel">
+        <h3>Trade Outcomes</h3>
+        <div class="info-list">
+          <div><div class="k">Win rate</div><div class="v" style="color:#1baf7a">68%</div></div>
+          <div><div class="k">Loss rate</div><div class="v" style="color:#e34948">32%</div></div>
+          <div><div class="k">Daily-loss limit used</div><div class="v" style="color:#eda100">24%</div></div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h3>Skips &amp; Blocks (7d)</h3>
+        <div class="info-list">
+          <div><div class="k">Regime Detector</div><div class="v mono">14</div></div>
+          <div><div class="k">Cooldown</div><div class="v mono">6</div></div>
+          <div><div class="k">Risk Manager</div><div class="v mono">2</div></div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h3>Trades by Weekday</h3>
+        <div class="muted" style="font-size:12px">Mon 4 · Tue 8 · Wed 6 · Thu 9 · Fri 7 · Sat 0 · Sun 0</div>
+      </div>
+    </div>
+
+    <h2 class="section">Agent Pipeline</h2>
+
+    <div class="stage-label">Scan</div>
+    <div class="agents-grid">
+      <div class="agent-card" style="--agent-color:#1baf7a">
+        <div class="agent-head">
+          <span class="agent-badge" style="background:#1baf7a">SCN</span>
+          <span class="agent-name">Signal Scanner</span>
+          <span class="status-chip"><span class="status-dot pulse" style="background:#1baf7a"></span>Running</span>
+        </div>
+        <div class="agent-task">Scanning QQQ for 0.15%+ moves (native buffer)</div>
+        <div class="agent-meta">Last signal: QQQ +0.183% (3 min)</div>
+      </div>
+    </div>
+
+    <div class="stage-label">Market Brain</div>
+    <div class="agents-grid">
+      <div class="agent-card" style="--agent-color:#1baf7a">
+        <div class="agent-head">
+          <span class="agent-badge" style="background:#1baf7a">CLD</span>
+          <span class="agent-name">Cooldown Check</span>
+          <span class="status-chip"><span class="status-dot" style="background:#1baf7a"></span>Passed</span>
+        </div>
+        <div class="agent-task">0 losses in last hour</div>
+        <div class="agent-meta">Clear</div>
+      </div>
+      <div class="agent-card" style="--agent-color:#1baf7a">
+        <div class="agent-head">
+          <span class="agent-badge" style="background:#1baf7a">IV</span>
+          <span class="agent-name">IV Analyzer</span>
+          <span class="status-chip"><span class="status-dot" style="background:#1baf7a"></span>Passed</span>
+        </div>
+        <div class="agent-task">Realized vol 19% (medium)</div>
+        <div class="agent-meta">Stop-loss set to 20%</div>
+      </div>
+      <div class="agent-card" style="--agent-color:#eda100">
+        <div class="agent-head">
+          <span class="agent-badge" style="background:#eda100">RGM</span>
+          <span class="agent-name">Regime Detector</span>
+          <span class="status-chip"><span class="status-dot" style="background:#eda100"></span>Blocked</span>
+        </div>
+        <div class="agent-task">SOFI PUT — choppy, strength 0.20</div>
+        <div class="agent-meta">Skipped 14 signals this week</div>
+      </div>
+      <div class="agent-card" style="--agent-color:#1baf7a">
+        <div class="agent-head">
+          <span class="agent-badge" style="background:#1baf7a">DIR</span>
+          <span class="agent-name">Direction Filter</span>
+          <span class="status-chip"><span class="status-dot" style="background:#1baf7a"></span>Passed</span>
+        </div>
+        <div class="agent-task">Day +0.3%, CALL aligned</div>
+        <div class="agent-meta">No conflict with trend</div>
+      </div>
+      <div class="agent-card" style="--agent-color:#1baf7a">
+        <div class="agent-head">
+          <span class="agent-badge" style="background:#1baf7a">LOS</span>
+          <span class="agent-name">Recent-Loss Check</span>
+          <span class="status-chip"><span class="status-dot" style="background:#1baf7a"></span>Passed</span>
+        </div>
+        <div class="agent-task">0/2 losses today</div>
+        <div class="agent-meta">Clear</div>
+      </div>
+      <div class="agent-card" style="--agent-color:#1baf7a">
+        <div class="agent-head">
+          <span class="agent-badge" style="background:#1baf7a">RSK</span>
+          <span class="agent-name">Risk Manager</span>
+          <span class="status-chip"><span class="status-dot" style="background:#1baf7a"></span>Passed</span>
+        </div>
+        <div class="agent-task">Equity $642 → size 1 contract</div>
+        <div class="agent-meta">Day loss limit: 24% used</div>
+      </div>
+      <div class="agent-card" style="--agent-color:#4c8dff">
+        <div class="agent-head">
+          <span class="agent-badge" style="background:#4c8dff">AI</span>
+          <span class="agent-name">Claude Judgment</span>
+          <span class="status-chip"><span class="status-dot" style="background:#4c8dff"></span>Idle</span>
+        </div>
+        <div class="agent-task">USE_CLAUDE_AI = False</div>
+        <div class="agent-meta">Advisory layer disabled</div>
+      </div>
+    </div>
+
+    <div class="stage-label">Execution</div>
+    <div class="agents-grid">
+      <div class="agent-card" style="--agent-color:#1baf7a">
+        <div class="agent-head">
+          <span class="agent-badge" style="background:#1baf7a">EXE</span>
+          <span class="agent-name">Execution</span>
+          <span class="status-chip"><span class="status-dot pulse" style="background:#1baf7a"></span>Running</span>
+        </div>
+        <div class="agent-task">Filled BUY 1x QQQ260828C515 @ $1.20</div>
+        <div class="agent-meta">Tastytrade paper account</div>
+      </div>
+      <div class="agent-card" style="--agent-color:#1baf7a">
+        <div class="agent-head">
+          <span class="agent-badge" style="background:#1baf7a">TRL</span>
+          <span class="agent-name">Trailing Stop Mgr</span>
+          <span class="status-chip"><span class="status-dot pulse" style="background:#1baf7a"></span>Running</span>
+        </div>
+        <div class="agent-task">1 open position — SL locked +35%</div>
+        <div class="agent-meta">Reacting to live DXLink ticks — never AI-gated</div>
+      </div>
+    </div>
+
+    <h2 class="section">Recent Trades</h2>
+    <div class="panel">
+      <table>
+        <thead><tr><th>Time</th><th>Symbol</th><th>Side</th><th>Qty</th><th>Fill Price</th><th>Reason Closed</th><th>Net P&amp;L</th></tr></thead>
+        <tbody>
+          <tr><td>09:24:21</td><td>QQQ 260828C515</td><td style="color:#e34948">SELL</td><td>1</td><td>$1.62</td><td>Trailing SL (+35% locked)</td><td style="color:#1baf7a">+$42.00</td></tr>
+          <tr><td>09:16:16</td><td>QQQ 260828C515</td><td style="color:#1baf7a">BUY</td><td>1</td><td>$1.20</td><td>entry</td><td>—</td></tr>
+          <tr><td>08:37:04</td><td>SPY 260828P540</td><td style="color:#e34948">SELL</td><td>2</td><td>$0.86</td><td>Hard SL (-20%)</td><td style="color:#e34948">-$21.60</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</body>
+</html>
