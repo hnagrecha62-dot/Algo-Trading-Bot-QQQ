@@ -1,5 +1,9 @@
 # Algo Trading Bot — QQQ Scalper
 
+**Live dashboard:** https://claude.ai/artifact/3mTgngt3wQzppiVXsbPiNi
+(`qqq_trading_floor.html` in this repo is a static snapshot of the same page —
+open the link above for the real-time version.)
+
 A QQQ options scalper with an AI-adaptive risk/decision layer, native
 Tastytrade market data (no yfinance in the live path), and a budget-capped
 Claude judgment layer as one advisory step in a larger deterministic pipeline.
