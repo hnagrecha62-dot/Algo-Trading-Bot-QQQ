@@ -1,0 +1,335 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>QQQ AI Trading Floor</title>
+<style>
+  :root {
+    --bg: #05070c; --panel: #0d1420; --panel-2: #111a2b;
+    --line: rgba(100,170,255,0.18); --border: rgba(110,180,255,0.22);
+    --text: #eaf2ff; --text-dim: #7e92ad;
+    --cyan: #28e0ff; --green: #2be37a; --red: #ff4d6a; --amber: #ffb224; --violet: #9b7bff;
+    --glow-cyan: 0 0 14px rgba(40,224,255,.55); --glow-green: 0 0 14px rgba(43,227,122,.55);
+    --glow-red: 0 0 14px rgba(255,77,106,.5); --glow-amber: 0 0 14px rgba(255,178,36,.5);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin:0; background: radial-gradient(ellipse at 50% -10%, #122037 0%, var(--bg) 55%);
+    color: var(--text); font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    background-image:
+      linear-gradient(var(--line) 1px, transparent 1px),
+      linear-gradient(90deg, var(--line) 1px, transparent 1px),
+      radial-gradient(ellipse at 50% -10%, #122037 0%, var(--bg) 55%);
+    background-size: 42px 42px, 42px 42px, 100% 100%;
+    min-height: 100vh;
+  }
+  .wrap { max-width: 1180px; margin:0 auto; padding: 26px 20px 60px; }
+
+  /* ---- top ticker arc ---- */
+  .ticker-bar {
+    display:flex; align-items:center; justify-content:space-between; gap:16px;
+    background: linear-gradient(180deg, rgba(20,30,48,.9), rgba(10,15,24,.9));
+    border: 1px solid var(--border); border-radius: 999px; padding: 10px 22px;
+    box-shadow: 0 0 24px rgba(40,224,255,0.08), inset 0 0 20px rgba(40,224,255,0.03);
+    margin-bottom: 22px; overflow:hidden;
+  }
+  .ticker-side { display:flex; gap:18px; font-size:12px; font-variant-numeric: tabular-nums; white-space:nowrap; }
+  .ticker-side .t-up { color: var(--green); } .ticker-side .t-down { color: var(--red); }
+  .ticker-mid { font-size:11px; letter-spacing:.14em; color: var(--text-dim); text-transform:uppercase; white-space:nowrap; }
+
+  /* ---- hero ---- */
+  .hero { text-align:center; margin: 6px 0 28px; position:relative; }
+  .hero h1 {
+    font-size: 30px; margin:0; letter-spacing:.06em; font-weight:800;
+    color: #fff; text-shadow: var(--glow-cyan), 0 0 40px rgba(40,224,255,.25);
+  }
+  .hero .tagline {
+    margin-top:8px; font-size:12.5px; letter-spacing:.3em; color: var(--cyan); text-transform:uppercase;
+  }
+  .hero .sub { margin-top:10px; font-size:13px; color: var(--text-dim); }
+  .orb-wrap { display:flex; justify-content:center; margin: 14px 0 4px; }
+  .orb {
+    width:110px; height:110px; border-radius:50%;
+    background: radial-gradient(circle at 35% 30%, rgba(40,224,255,.5), rgba(40,224,255,.05) 60%, transparent 70%);
+    border: 1px solid rgba(40,224,255,.4);
+    box-shadow: 0 0 40px rgba(40,224,255,.35), inset 0 0 30px rgba(40,224,255,.2);
+    position:relative; animation: breathe 3.2s ease-in-out infinite;
+  }
+  .orb::before, .orb::after {
+    content:""; position:absolute; inset:14px; border-radius:50%; border:1px solid rgba(40,224,255,.3);
+    animation: spin 8s linear infinite;
+  }
+  .orb::after { inset:28px; border-color: rgba(155,123,255,.4); animation-duration: 5s; animation-direction:reverse; }
+  @keyframes breathe { 0%,100%{ transform:scale(1); } 50%{ transform:scale(1.05); } }
+  @keyframes spin { from{ transform:rotate(0);} to{ transform:rotate(360deg);} }
+
+  /* ---- status row (Market Analysis / Risk / Execution / Portfolio) ---- */
+  .checklist { display:flex; justify-content:center; gap:22px; flex-wrap:wrap; margin: 20px 0 30px; }
+  .check-item { display:flex; align-items:center; gap:7px; font-size:12.5px; color: var(--text-dim); }
+  .check-item .box { width:15px; height:15px; border-radius:4px; border:1.5px solid rgba(43,227,122,.5); display:flex; align-items:center; justify-content:center; font-size:11px; color:var(--green); }
+  .check-item.on .box { background: rgba(43,227,122,.15); box-shadow: var(--glow-green); }
+  .check-item.on { color: var(--text); }
+
+  /* ---- station grid ---- */
+  h2.section { font-size:13px; letter-spacing:.14em; text-transform:uppercase; color: var(--text-dim); margin: 30px 0 14px; display:flex; align-items:center; gap:10px; }
+  h2.section::after { content:""; flex:1; height:1px; background: linear-gradient(90deg, var(--border), transparent); }
+  .station-grid { display:grid; grid-template-columns: repeat(auto-fit, minmax(260px,1fr)); gap:18px; }
+  .station {
+    background: linear-gradient(180deg, var(--panel-2), var(--panel));
+    border: 1px solid var(--border); border-radius: 14px; padding: 16px;
+    position:relative; overflow:hidden;
+  }
+  .station::before {
+    content:""; position:absolute; inset:-1px; border-radius:14px; padding:1px;
+    background: linear-gradient(135deg, var(--glow-color, rgba(40,224,255,.5)), transparent 40%);
+    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor; mask-composite: exclude; pointer-events:none; opacity:.7;
+  }
+  .scene {
+    position:relative; height:118px; margin: -16px -16px 12px; border-radius:14px 14px 0 0; overflow:hidden;
+    background: radial-gradient(ellipse at 50% 115%, rgba(255,255,255,.05), transparent 65%), linear-gradient(180deg, #0a1120, #070c16);
+  }
+  .scene .mon { position:absolute; top:12px; width:36px; height:25px; background:#02060c; border:1.5px solid rgba(255,255,255,.14); border-radius:3px; }
+  .scene .mon.l { left:24%; transform:translateX(-50%); }
+  .scene .mon.r { left:76%; transform:translateX(-50%); }
+  .scene .mon::after {
+    content:""; position:absolute; inset:2.5px; border-radius:1px;
+    background: var(--glow-color, var(--cyan)); opacity:.55; animation: flicker 2.4s infinite ease-in-out;
+  }
+  .scene .mon::before {
+    content:""; position:absolute; left:50%; bottom:-5px; width:6px; height:5px; background:#1a2434; transform:translateX(-50%);
+  }
+  @keyframes flicker { 0%,100%{opacity:.35} 50%{opacity:.65} }
+  .scene .core {
+    position:absolute; bottom:14px; left:50%; transform:translateX(-50%);
+    width:40px; height:40px; border-radius:50%;
+    background: radial-gradient(circle at 35% 30%, rgba(255,255,255,.35), transparent 60%),
+                radial-gradient(circle, var(--glow-color, var(--cyan)) 0%, rgba(0,0,0,0) 72%);
+    box-shadow: 0 0 22px var(--glow-color, var(--cyan)), inset 0 0 10px rgba(255,255,255,.25);
+    border: 1px solid rgba(255,255,255,.35);
+    animation: pulse-core 2.6s infinite ease-in-out;
+  }
+  .scene .core.dim { opacity:.35; filter: grayscale(.5); animation:none; box-shadow:none; }
+  @keyframes pulse-core { 0%,100%{ transform:translateX(-50%) scale(1); } 50%{ transform:translateX(-50%) scale(1.08); } }
+  .scene .desk-edge { position:absolute; bottom:0; left:0; right:0; height:10px; background: linear-gradient(180deg, rgba(255,255,255,.07), rgba(0,0,0,.25)); border-top:1px solid rgba(255,255,255,.1); }
+  .station-head { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:10px; }
+  .station-name { font-weight:700; font-size:14.5px; color:#fff; }
+  .station-role { font-size:11.5px; color: var(--text-dim); margin-top:2px; }
+  .status-pill {
+    font-size:10px; padding: 2px 8px; border-radius:999px; font-weight:700; letter-spacing:.05em;
+    display:inline-flex; align-items:center; gap:5px; margin-top:5px; width:fit-content;
+  }
+  .status-pill.live  { background: rgba(43,227,122,.14); color: var(--green); border:1px solid rgba(43,227,122,.4); }
+  .status-pill.paper { background: rgba(40,224,255,.12); color: var(--cyan); border:1px solid rgba(40,224,255,.4); }
+  .status-pill.idle  { background: rgba(255,178,36,.12); color: var(--amber); border:1px solid rgba(255,178,36,.4); }
+  .dot-blink { width:6px; height:6px; border-radius:50%; background:currentColor; animation: blink 1.4s infinite; }
+  @keyframes blink { 0%,100%{opacity:1} 50%{opacity:.25} }
+
+  .stat-row { display:flex; justify-content:space-between; align-items:baseline; margin: 10px 0 6px; }
+  .stat-row .label { font-size:11px; color: var(--text-dim); text-transform:uppercase; letter-spacing:.06em; }
+  .stat-row .value { font-size:19px; font-weight:700; font-variant-numeric: tabular-nums; color:#fff; }
+  svg.spark { width:100%; height:38px; display:block; margin: 6px 0; }
+  table.trades { width:100%; border-collapse:collapse; font-size:11.5px; margin-top:4px; }
+  table.trades th { text-align:left; color: var(--text-dim); font-weight:600; padding:3px 3px; border-bottom:1px solid rgba(255,255,255,.08); text-transform:uppercase; font-size:9.5px; letter-spacing:.04em; }
+  table.trades td { padding:3px 3px; border-bottom:1px solid rgba(255,255,255,.05); font-variant-numeric: tabular-nums; color: #cfe2ff; }
+  .note { font-size:10.5px; color: var(--text-dim); line-height:1.5; margin-top:8px; }
+  .updated { font-size:10px; color: var(--text-dim); margin-top:6px; }
+  .up { color: var(--green); } .down { color: var(--red); }
+
+  .metrics-row { display:flex; justify-content:center; gap:28px; flex-wrap:wrap; margin: 18px 0 6px; }
+  .metric-tile { text-align:center; min-width:110px; }
+  .metric-tile .m-label { font-size:10.5px; letter-spacing:.08em; text-transform:uppercase; color: var(--text-dim); }
+  .metric-tile .m-value { font-size:20px; font-weight:800; font-variant-numeric: tabular-nums; margin-top:3px; text-shadow: 0 0 12px currentColor; }
+  .sync-chip { font-size:11px; color: var(--text-dim); display:flex; align-items:center; gap:6px; justify-content:center; margin-top:10px; }
+  .sync-dot { width:7px; height:7px; border-radius:50%; background: var(--green); box-shadow: var(--glow-green); animation: blink 2s infinite; }
+  .theme-row { text-align:center; margin-top:4px; }
+  .theme-toggle { font-size:11px; color: var(--text-dim); background: transparent; border:1px solid var(--border); border-radius:8px; padding:5px 10px; cursor:pointer; }
+
+  footer { margin-top:36px; font-size:11.5px; color: var(--text-dim); border-top:1px solid var(--border); padding-top:16px; line-height:1.6; }
+  a { color: var(--cyan); }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <div class="ticker-bar" id="tickerBar">
+    <div class="ticker-side" id="tickerLeft"></div>
+    <div class="ticker-mid">Tastytrade &middot; Live</div>
+    <div class="ticker-side" id="tickerRight"></div>
+  </div>
+
+  <div class="hero">
+    <div class="orb-wrap"><div class="orb"></div></div>
+    <h1>QQQ AI TRADING FLOOR</h1>
+    <div class="tagline">Analyze &middot; Decide &middot; Execute</div>
+    <div class="sub">Two automated desks &middot; real trade logs, synced on request</div>
+    <div class="metrics-row" id="metricsRow"></div>
+    <div class="checklist" id="checklist"></div>
+    <div class="sync-chip"><span class="sync-dot"></span> <span id="syncLabel">connecting&hellip;</span></div>
+    <div class="theme-row"><button class="theme-toggle" onclick="document.body.classList.toggle('alt')">Toggle glow</button></div>
+  </div>
+
+  <h2 class="section">Trading stations</h2>
+  <div class="station-grid" id="stationGrid"></div>
+
+  <footer>
+    <p><b>What this is:</b> a live-synced view of the actual trade logs from this repo. Source: <code>scalper_*.xlsx</code> (live scalper) and <code>scalper_v2_*.xlsx</code> (combined-signal paper validator). Data is pushed into this page's database by Claude reading those files &mdash; there is no public API for the local scripts to push here directly, so updates land when asked for, not instantly tick-by-tick.</p>
+    <p>Repo: <a href="https://github.com/hnagrecha62-dot/Algo-Trading-Bot-QQQ" target="_blank">Algo-Trading-Bot-QQQ</a></p>
+  </footer>
+
+</div>
+
+<script>
+function esc(s){ return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+
+function sceneHTML(color, dim){
+  return `<div class="scene">
+    <div class="mon l"></div><div class="mon r"></div>
+    <div class="core${dim?' dim':''}"></div>
+    <div class="desk-edge"></div>
+  </div>`;
+}
+function fmtPnl(v){
+  const n = Number(v) || 0;
+  const sign = n > 0 ? "+" : "";
+  const cls = n > 0 ? "up" : (n < 0 ? "down" : "");
+  return `<span class="${cls}">${sign}${n.toFixed(2)}</span>`;
+}
+function timeAgo(iso){
+  if (!iso) return "never synced";
+  const s = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime())/1000));
+  if (s < 60) return "just now";
+  if (s < 3600) return Math.floor(s/60) + "m ago";
+  if (s < 86400) return Math.floor(s/3600) + "h ago";
+  return Math.floor(s/86400) + "d ago";
+}
+function sparkline(values, color){
+  const w = 280, h = 38, pad = 4;
+  const vals = (values && values.length) ? values : [0,0];
+  const min = Math.min(...vals), max = Math.max(...vals);
+  const span = (max - min) || 1;
+  const pts = vals.map((v,i) => {
+    const x = pad + (i/(vals.length-1 || 1)) * (w - pad*2);
+    const y = h - pad - ((v - min)/span) * (h - pad*2);
+    return [x,y];
+  });
+  const path = pts.map((p,i)=> (i===0?"M":"L")+p[0].toFixed(1)+","+p[1].toFixed(1)).join(" ");
+  const areaPath = path + ` L${pts[pts.length-1][0].toFixed(1)},${h} L${pts[0][0].toFixed(1)},${h} Z`;
+  const last = pts[pts.length-1];
+  const gid = 'g'+Math.random().toString(36).slice(2,9);
+  return `<svg class="spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">
+    <defs><linearGradient id="${gid}" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="${color}" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="${color}" stop-opacity="0"/>
+    </linearGradient></defs>
+    <path d="${areaPath}" fill="url(#${gid})" stroke="none"/>
+    <path d="${path}" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="filter:drop-shadow(0 0 4px ${color})"/>
+    <circle cx="${last[0]}" cy="${last[1]}" r="3" fill="${color}" style="filter:drop-shadow(0 0 5px ${color})"/>
+  </svg>`;
+}
+
+const ACTIVE = {
+  qqq_live: { name:"QQQ Scalper",     role:"Live \u00b7 Tastytrade \u00b7 0DTE options",   avatar:"\u{1F916}", glow:"var(--green)", symbol:"QQQL" },
+  qqq_v2:   { name:"QQQ Combined-v2", role:"Paper \u00b7 UT Bot + EMA + regime filter",     avatar:"\u{1F9BE}", glow:"var(--cyan)",  symbol:"QQQV2" },
+};
+const DESK_ORDER = ["qqq_live","qqq_v2"];
+const DEFAULT_DOC = { status:"idle", statusLabel:"WAITING", equityLabel:"Equity", equityValue:"&ndash;", equitySeries:[0,0], pnlToday:0, trades:[], note:"Waiting on the database connection&hellip;", updatedAt:null };
+const state = {};
+DESK_ORDER.forEach(id => state[id] = {...DEFAULT_DOC});
+
+const grid = document.getElementById('stationGrid');
+const cardEls = {};
+DESK_ORDER.forEach(id => { const el = document.createElement('div'); el.className = 'station'; grid.appendChild(el); cardEls[id] = el; });
+
+function pillClass(status){ return status === 'live' ? 'live' : (status === 'paper' ? 'paper' : 'idle'); }
+
+function render(id){
+  const d = state[id], meta = ACTIVE[id];
+  const el = cardEls[id];
+  el.style.setProperty('--glow-color', meta.glow);
+  const rowsHtml = (d.trades && d.trades.length)
+    ? d.trades.map(t => `<tr><td>${esc(t.t)}</td><td>${esc(t.d)}</td><td>${esc(t.r)}</td><td>${fmtPnl(t.pnl)}</td></tr>`).join("")
+    : `<tr><td colspan="4" style="color:var(--text-dim)">No trades logged yet</td></tr>`;
+  const isDim = d.status !== 'live' && id !== 'qqq_v2';
+  el.innerHTML = `
+    ${sceneHTML(meta.glow, isDim)}
+    <div class="station-head">
+      <div>
+        <div class="station-name">${esc(meta.name)}</div>
+        <div class="station-role">${esc(meta.role)}</div>
+      </div>
+      <div class="status-pill ${esc(d.status==='live'?'live':(id==='qqq_v2'?'paper':'idle'))}"><span class="dot-blink"></span>${esc(d.statusLabel)}</div>
+    </div>
+    <div class="stat-row">
+      <div><div class="label">${esc(d.equityLabel)}</div><div class="value">${d.equityValue}</div></div>
+      <div style="text-align:right"><div class="label">Last P&amp;L</div><div class="value" style="font-size:15px">${fmtPnl(d.pnlToday)}</div></div>
+    </div>
+    ${sparkline(d.equitySeries, meta.glow)}
+    <table class="trades"><thead><tr><th>When</th><th>Detail</th><th>Reason</th><th>P&amp;L</th></tr></thead><tbody>${rowsHtml}</tbody></table>
+    <div class="note">${esc(d.note)}</div>
+    <div class="updated">Synced: ${timeAgo(d.updatedAt)}</div>
+  `;
+  renderTicker();
+  renderMetrics();
+  renderChecklist();
+}
+DESK_ORDER.forEach(render);
+
+function renderTicker(){
+  const left = [], right = [];
+  DESK_ORDER.forEach((id,i) => {
+    const d = state[id], meta = ACTIVE[id];
+    const latest = (d.trades && d.trades.length) ? d.trades[d.trades.length-1] : null;
+    const pnl = latest ? latest.pnl : 0;
+    const cls = pnl > 0 ? 't-up' : (pnl < 0 ? 't-down' : '');
+    const arrow = pnl > 0 ? '\u25B2' : (pnl < 0 ? '\u25BC' : '\u25CF');
+    const txt = `${meta.symbol} <span class="${cls}">${arrow} ${latest ? Math.abs(pnl).toFixed(2) : '--'}</span>`;
+    (i % 2 === 0 ? left : right).push(`<span>${txt}</span>`);
+  });
+  document.getElementById('tickerLeft').innerHTML = left.join('');
+  document.getElementById('tickerRight').innerHTML = right.join('');
+}
+
+function renderMetrics(){
+  let totalPnl = 0, totalTrades = 0;
+  DESK_ORDER.forEach(id => {
+    const d = state[id];
+    (d.trades||[]).forEach(t => { totalPnl += Number(t.pnl)||0; totalTrades++; });
+  });
+  const tiles = [
+    { label:"Total P&L (logged)", value: (totalPnl>=0?'+':'') + totalPnl.toFixed(2), color: totalPnl>=0?'var(--green)':'var(--red)' },
+    { label:"Trades Logged", value: totalTrades, color:'var(--cyan)' },
+    { label:"Desks Live", value: DESK_ORDER.filter(id=>state[id].status==='live').length + '/' + DESK_ORDER.length, color:'var(--amber)' },
+  ];
+  document.getElementById('metricsRow').innerHTML = tiles.map(t =>
+    `<div class="metric-tile"><div class="m-label">${esc(t.label)}</div><div class="m-value" style="color:${t.color}">${esc(t.value)}</div></div>`
+  ).join('');
+}
+function renderChecklist(){
+  const items = [
+    { label:"Market Analysis", on: true },
+    { label:"Risk Assessment", on: true },
+    { label:"Trade Execution", on: DESK_ORDER.some(id => state[id].status === 'live') },
+    { label:"Paper Validated", on: DESK_ORDER.some(id => state[id].trades && state[id].trades.length) },
+  ];
+  document.getElementById('checklist').innerHTML = items.map(it =>
+    `<div class="check-item ${it.on?'on':''}"><span class="box">${it.on?'\u2713':''}</span>${esc(it.label)}</div>`
+  ).join('');
+}
+
+(async () => {
+  const syncLabel = document.getElementById('syncLabel');
+  try {
+    const db = await claude.use("db");
+    if (!db) { syncLabel.textContent = "offline (sign in to sync)"; return; }
+    syncLabel.textContent = "live";
+    DESK_ORDER.forEach(id => {
+      db.collection("desks").doc(id).onSnapshot(snap => {
+        if (snap && snap.exists) { state[id] = { ...DEFAULT_DOC, ...snap.data() }; render(id); }
+      });
+    });
+  } catch (e) { syncLabel.textContent = "offline"; }
+})();
+</script>
+</body>
+</html>
