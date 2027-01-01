@@ -59,26 +59,14 @@ UT_BOT_MIN_TREND_STRENGTH = 0.5     # only trust UT Bot when
                                      # detect_regime() already agrees
                                      # the market is trending, not choppy
 
-# Native Tastytrade market data (replaces yfinance for live/paper-real-prices modes)
+# Native Tastytrade streaming price buffer (kept for the Scalper class's
+# price_buffer attribute; not exercised by the momentum paper mode, which
+# uses get_option_price()'s yfinance path instead).
 try:
     import tasty_data
     TASTY_DATA_AVAILABLE = True
 except ImportError:
     TASTY_DATA_AVAILABLE = False
-    print("tasty_data.py not found — live/paper-real modes need it; "
-          "falling back to yfinance where possible")
-
-# Combined v2 signal (2026-12-30 quant review) -- UT Bot + EMA + speed +
-# regime quality + volume confirmation. Backtested as the most selective,
-# best risk-profile entry so far, but only fired ~2x in 8 backtested
-# days -- NOT statistically validated (n=2). Mode [4] below runs this
-# forced-paper so it can accumulate a real sample before ever being
-# considered for live money.
-try:
-    import combined_signal
-    COMBINED_SIGNAL_AVAILABLE = True
-except ImportError:
-    COMBINED_SIGNAL_AVAILABLE = False
 
 # Momentum+regime signal (2026-12-31 quant review, backtest_momentum_qqq.py)
 # -- loose momentum entry (not the 9-condition confluence above). Validated
@@ -195,35 +183,6 @@ def get_price_speed(symbol: str) -> Optional[dict]:
         return None
 
 
-def find_fastest_mover() -> Optional[dict]:
-    results = []
-    for sym in SYMBOLS:
-        data = get_price_speed(sym)
-        if data and abs(data["speed"]) >= SPEED_PCT:
-            results.append(data)
-    if not results:
-        return None
-    results.sort(key=lambda x: abs(x["speed"]), reverse=True)
-    best = results[0]
-    pr(f"SIGNAL: {best['symbol']} {best['speed']:+.3f}% "
-       f"in {LOOKBACK}min -> {best['direction']}", G)
-    return best
-
-
-def find_fastest_mover_live(buffer) -> Optional[dict]:
-    """
-    Native-Tastytrade replacement for find_fastest_mover(): reads off
-    the continuously-streamed PriceBuffer (tasty_data.py) instead of
-    polling yfinance. Instant -- no network call on this path at all,
-    since the buffer is kept warm by a background streaming task.
-    """
-    data = buffer.speed_pct(LOOKBACK)
-    if not data or abs(data["speed"]) < SPEED_PCT:
-        return None
-    pr(f"SIGNAL: {data['symbol']} {data['speed']:+.3f}% "
-       f"in {LOOKBACK}min -> {data['direction']}", G)
-    return data
-
 # ─────────────────────────────────────────
 # OPTION PRICE FETCHER
 # ─────────────────────────────────────────
@@ -284,65 +243,6 @@ def get_option_price(symbol: str, direction: str,
         }
     except Exception:
         return {}
-
-# ─────────────────────────────────────────
-# ORDER PLACEMENT — uses OCC symbol format
-# ─────────────────────────────────────────
-
-async def place_order(session, account_number: str,
-                      tt_sym: str, contracts: int,
-                      action: str) -> bool:
-    """
-    Place order on Tastytrade.
-    Converts streamer symbol (.QQQ260818C718)
-    to OCC format (QQQ   260818C00718000) for orders.
-    """
-    if PAPER_MODE or session is None:
-        pr(f"[PAPER] {action} {contracts}x {tt_sym}", Y)
-        return True
-
-    try:
-        from tastytrade import Account
-        from tastytrade.instruments import Option
-        from tastytrade.order import (
-            NewOrder, OrderAction, OrderTimeInForce,
-            OrderType, InstrumentType, Leg
-        )
-
-        # Convert streamer symbol to OCC format
-        # .QQQ260818C718 -> QQQ   260818C00718000
-        occ_sym = Option.streamer_symbol_to_occ(tt_sym)
-        if not occ_sym:
-            pr(f"Cannot convert symbol {tt_sym} to OCC", R)
-            return False
-
-        pr(f"Symbol: {tt_sym} -> OCC: {occ_sym}", Y)
-
-        action_map = {
-            "Buy to Open":   OrderAction.BUY_TO_OPEN,
-            "Sell to Close": OrderAction.SELL_TO_CLOSE,
-        }
-
-        account = await Account.get(session, account_number)
-        order   = NewOrder(
-            time_in_force = OrderTimeInForce.DAY,
-            order_type    = OrderType.MARKET,
-            legs          = [Leg(
-                instrument_type = InstrumentType.EQUITY_OPTION,
-                symbol          = occ_sym,
-                action          = action_map[action],
-                quantity        = contracts,
-            )]
-        )
-
-        result = await account.place_order(session, order, dry_run=False)
-        pr(f"ORDER PLACED: {action} {contracts}x {occ_sym}", G)
-        return True
-
-    except Exception as e:
-        pr(f"Order failed: {e}", R)
-        time.sleep(3)
-        return False
 
 # ─────────────────────────────────────────
 # TRADE OBJECT
@@ -703,272 +603,6 @@ class Scalper:
         except Exception:
             pass
 
-    async def run_live(self, session):
-        """
-        Continuous WebSocket streaming.
-        SL checked on every price tick.
-        Real orders placed via Tastytrade API.
-        """
-        from tastytrade import DXLinkStreamer
-        from tastytrade.dxfeed import Quote
-
-        self.running = True
-        mode = "PAPER (real prices)" if PAPER_MODE else "LIVE TRADING"
-        pr(f"QQQ Scalper started -- {mode}", G)
-        pr(f"Account: {self.account_number}", Y)
-        pr(f"Signal: {SPEED_PCT}%+ in {LOOKBACK}min | "
-           f"SL checked every tick", G)
-
-        # Native Tastytrade streaming feed for the underlying -- replaces
-        # the old 15s yfinance poll. Runs continuously in the background;
-        # find_fastest_mover_live() reads the warm buffer instantly.
-        stream_task = None
-        if TASTY_DATA_AVAILABLE and self.price_buffer is not None:
-            stream_task = asyncio.create_task(
-                tasty_data.stream_underlying(
-                    session, SYMBOLS[0], self.price_buffer, self.stream_stop
-                )
-            )
-            pr(f"Native Tastytrade data feed active for {SYMBOLS[0]} "
-               f"(no Yahoo Finance in this path)", G)
-        else:
-            pr("tasty_data unavailable -- entry scan falling back to "
-               "yfinance polling every SCAN_SECS", Y)
-
-        last_scan    = 0
-        last_display = 0
-
-        try:
-            await self._run_live_loop(session, last_scan, last_display)
-        finally:
-            self.stream_stop["stop"] = True
-            if stream_task:
-                stream_task.cancel()
-
-    async def _run_live_loop(self, session, last_scan, last_display):
-        from tastytrade import DXLinkStreamer
-        from tastytrade.dxfeed import Quote
-
-        last_equity_sync = time.time()  # already synced once at startup
-
-        while self.running:
-
-            if time.time() - last_display >= 3:
-                self.print_status()
-                last_display = time.time()
-
-            # Periodic resync to the real Tastytrade balance -- catches
-            # anything our local win/loss deltas wouldn't (fees, prior
-            # session drift, manual account activity). Only when flat
-            # (no open position) so it never fires mid-trade. Read-only.
-            if (not self.position and self.brain and self.account_number
-                    and time.time() - last_equity_sync >= 600):
-                last_equity_sync = time.time()
-                try:
-                    from tasty_connect import get_account_equity
-                    live_equity = await get_account_equity(session, self.account_number)
-                    if live_equity > 0:
-                        self.brain.risk.equity = live_equity
-                        self.brain.risk.peak_equity = max(
-                            self.brain.risk.peak_equity, live_equity
-                        )
-                        from market_brain import save_risk_state
-                        save_risk_state(self.brain.risk)
-                except Exception as e:
-                    pr(f"Equity resync failed: {e}", Y)
-
-            if self.position:
-                try:
-                    async with DXLinkStreamer(session) as streamer:
-                        await streamer.subscribe(
-                            Quote, [self.position.tt_sym]
-                        )
-
-                        async for quote in streamer.listen(Quote):
-                            bid = float(getattr(quote, 'bid_price', 0) or 0)
-                            ask = float(getattr(quote, 'ask_price', 0) or 0)
-
-                            if bid > 0 and ask > 0:
-                                mid    = round((bid + ask) / 2, 3)
-                                reason = self.update_price(mid)
-
-                                if time.time() - last_display >= 3:
-                                    self.print_status()
-                                    last_display = time.time()
-
-                                if reason:
-                                    await self.close_trade(
-                                        session, mid, reason
-                                    )
-                                    break
-
-                            if not self.position:
-                                break
-
-                except Exception as e:
-                    pr(f"Stream error: {e} -- retrying", Y)
-                    await asyncio.sleep(2)
-
-            elif not self.stats.stopped:
-                if time.time() - last_scan >= SCAN_SECS:
-                    last_scan = time.time()
-                    mover = None
-
-                    if TASTY_DATA_AVAILABLE and self.price_buffer is not None:
-                        # UT Bot gate: only inside the configured morning
-                        # window, and only when the (unchanged) regime
-                        # detector already agrees the market is trending.
-                        # Native buffer read, no network call either way.
-                        now_t = datetime.now()
-                        in_window = UT_BOT_START <= (now_t.hour, now_t.minute) < UT_BOT_END
-                        if UT_BOT_ENABLED and BRAIN_AVAILABLE and in_window:
-                            regime_data = market_brain.detect_regime(self.price_buffer)
-                            trending = (
-                                regime_data.get("regime") in ("TRENDING", "WEAK_TREND")
-                                and regime_data.get("trend_strength", 0) >= UT_BOT_MIN_TREND_STRENGTH
-                            )
-                            if trending:
-                                ut_sig = market_brain.ut_bot_signal(self.price_buffer)
-                                if ut_sig:
-                                    mover = {
-                                        "symbol": SYMBOLS[0],
-                                        "speed": regime_data.get("trend_strength", 0),
-                                        "direction": ut_sig["direction"],
-                                        "current": ut_sig["current"],
-                                    }
-                                    pr(f"UT Bot crossover: {ut_sig['direction']} "
-                                       f"(regime {regime_data['regime']}, "
-                                       f"trend {regime_data['trend_strength']:.2f})", G)
-
-                        if mover is None:
-                            mover = find_fastest_mover_live(self.price_buffer)
-                    else:
-                        mover = find_fastest_mover()
-
-                    if mover:
-                        if TASTY_DATA_AVAILABLE:
-                            opt = await tasty_data.get_atm_option(
-                                session, mover["symbol"],
-                                mover["direction"], mover["current"]
-                            )
-                        else:
-                            opt = get_option_price(
-                                mover["symbol"],
-                                mover["direction"],
-                                mover["current"]
-                            )
-                        if opt and opt.get("premium", 0) < MIN_PREMIUM:
-                            pr(f"Premium ${opt.get('premium', 0):.2f} below "
-                               f"${MIN_PREMIUM:.2f} floor -- skipping", Y)
-                            opt = {}
-                        if opt and opt.get("premium", 0) > 0:
-                            vol_str = f"vol:{opt['volume']}" if opt.get("volume", -1) >= 0 else "vol:n/a (native feed)"
-                            pr(f"Option: {opt['tt_sym']} "
-                               f"${opt['premium']:.2f} {vol_str}", G)
-                            await self.open_trade(mover, opt)
-                        else:
-                            pr("No liquid option -- waiting", Y)
-
-            await asyncio.sleep(0.5)
-
-    def run_paper_yfinance(self):
-        global PAPER_MODE
-        PAPER_MODE   = True
-        self.running = True
-        pr("QQQ Scalper -- PAPER MODE yfinance", Y)
-        pr("Ctrl+C to stop", Y)
-
-        last_scan = 0
-
-        while self.running:
-            self.print_status()
-
-            if self.position:
-                opt = get_option_price(
-                    self.position.symbol,
-                    self.position.direction,
-                    self.position.stock_price
-                )
-                if opt and opt.get("premium", 0) > 0:
-                    reason = self.update_price(opt["premium"])
-                    if reason:
-                        asyncio.run(self.close_trade(
-                            None, opt["premium"], reason
-                        ))
-            elif not self.stats.stopped:
-                if time.time() - last_scan >= SCAN_SECS:
-                    last_scan = time.time()
-                    mover = find_fastest_mover()
-                    if mover:
-                        opt = get_option_price(
-                            mover["symbol"],
-                            mover["direction"],
-                            mover["current"]
-                        )
-                        if opt and opt.get("premium", 0) > 0:
-                            asyncio.run(self.open_trade(mover, opt))
-
-            time.sleep(5)
-
-    def run_paper_combined_v2(self):
-        """
-        Validation mode for the 2026-12-30 combined entry signal (UT Bot +
-        EMA + speed + regime + volume confirmation -- see combined_signal.py).
-        FORCED PAPER, no exceptions -- this signal backtested with n=2 over
-        8 days, which is not a real sample. This mode exists purely to
-        accumulate real occurrences over time before any live-money
-        decision is made. Exit management (dynamic/tight trailing stop)
-        is identical to every other mode -- only the entry differs.
-        """
-        global PAPER_MODE
-        PAPER_MODE = True
-        self.running = True
-        pr("QQQ Scalper -- COMBINED V2 SIGNAL (validation / paper only)", Y)
-        pr("This entry signal is NOT yet validated -- logging to "
-           f"{self.log_prefix}_{date.today()}.xlsx for review", Y)
-        pr("Ctrl+C to stop", Y)
-
-        last_scan = 0
-
-        while self.running:
-            self.print_status()
-
-            if self.position:
-                opt = get_option_price(
-                    self.position.symbol,
-                    self.position.direction,
-                    self.position.stock_price
-                )
-                if opt and opt.get("premium", 0) > 0:
-                    reason = self.update_price(opt["premium"])
-                    if reason:
-                        asyncio.run(self.close_trade(
-                            None, opt["premium"], reason
-                        ))
-            else:
-                # Self-exit once the market's closed (15:00 CST / 16:00 ET)
-                # and flat -- lets an unattended scheduled run end cleanly
-                # on its own every day instead of needing an external kill.
-                now = datetime.now()
-                if (now.hour, now.minute) >= (15, 5):
-                    pr("Market closed -- flat, exiting for the day", Y)
-                    self.save_log()
-                    break
-
-                if not self.stats.stopped and time.time() - last_scan >= SCAN_SECS:
-                    last_scan = time.time()
-                    mover = combined_signal.get_combined_signal(SYMBOLS[0])
-                    if mover:
-                        opt = get_option_price(
-                            mover["symbol"],
-                            mover["direction"],
-                            mover["current"]
-                        )
-                        if opt and opt.get("premium", 0) > 0:
-                            asyncio.run(self.open_trade(mover, opt))
-
-            time.sleep(5)
-
     def run_paper_momentum(self):
         """
         Validation mode for the momentum+regime entry signal (loose
@@ -1049,88 +683,14 @@ class Scalper:
 
             time.sleep(5)
 
-# ─────────────────────────────────────────
-# MAIN
-# ─────────────────────────────────────────
-
-async def main_async(paper_mode: bool = False):
-    global PAPER_MODE
-    PAPER_MODE = paper_mode
-
-    from tasty_connect import load_config, load_token
-    from tastytrade import Session, Account
-
-    print("\n  Connecting to Tastytrade...")
-    config = load_config()
-    token  = load_token(is_paper=paper_mode)
-
-    if not config or not token:
-        print(f"  {R}No token found -- run tasty_connect.py first{X}")
-        return
-
-    try:
-        session = Session(
-            provider_secret = config["client_secret"],
-            refresh_token   = token,
-            is_test         = False,
-        )
-        print(f"  {G}Connected!{X}")
-
-        async with session:
-            account_number = ""
-            try:
-                accounts = await Account.get(session)
-                acc      = accounts[0] if isinstance(accounts, list) \
-                           else accounts
-                account_number = acc.account_number
-                mode = "PAPER" if paper_mode else "LIVE"
-                print(f"  Account: {account_number} [{mode}]")
-            except Exception as e:
-                print(f"  Account lookup failed: {e}")
-                print(f"  Continuing without account number...")
-
-            scalper = Scalper(
-                session        = session,
-                account_number = account_number,
-            )
-
-            # Sync risk-manager equity to the REAL account balance before
-            # trading starts, instead of trusting the hardcoded $500
-            # STARTING_CAPITAL / CAPITAL constants. Read-only call
-            # (get_balances) -- cannot move money.
-            if scalper.brain and account_number:
-                from tasty_connect import get_account_equity
-                live_equity = await get_account_equity(session, account_number)
-                if live_equity > 0:
-                    old = scalper.brain.risk.equity
-                    scalper.brain.risk.equity = live_equity
-                    scalper.brain.risk.peak_equity = max(
-                        scalper.brain.risk.peak_equity, live_equity
-                    )
-                    from market_brain import save_risk_state
-                    save_risk_state(scalper.brain.risk)
-                    print(f"  {G}Equity synced to live balance: "
-                          f"${old:.2f} -> ${live_equity:.2f}{X}")
-                else:
-                    print(f"  {Y}Could not read live balance -- "
-                          f"using last known equity ${scalper.brain.risk.equity:.2f} "
-                          f"(from brain_state.json / STARTING_CAPITAL default){X}")
-
-            await scalper.run_live(session)
-
-    except Exception as e:
-        print(f"  {R}Connection failed: {e}{X}")
-
-
 def main():
     os.system("cls" if os.name == "nt" else "clear")
     print(f"\n  {'='*55}")
     print(f"  {W}QQQ MOMENTUM SCALPER{X}")
-    print(f"  Real orders + continuous streaming + trailing SL")
+    print(f"  Weekly-option momentum+regime signal -- paper only")
     print(f"  {'='*55}")
     print(f"\n  Settings:")
-    print(f"  Capital:  ${CAPITAL} default (synced to live Tastytrade "
-          f"balance once connected) | Per trade: "
+    print(f"  Capital:  ${CAPITAL} default | Per trade: "
           f"{CAPITAL_PCT*100:.0f}% of equity")
     print(f"  Signal:   QQQ moves {SPEED_PCT}%+ in {LOOKBACK}min")
     print(f"  Strike:   {OTM_STRIKES} strikes OTM")
@@ -1140,70 +700,16 @@ def main():
     print(f"            fixed {TIGHT_TRAIL*100:.0f}% trail behind peak "
           f"once past +{TIGHT_TRAIL_TRIGGER*100:.0f}%")
     print(f"  Limits:   {MAX_TRADES} trades/day | "
-          f"stop after {MAX_LOSSES} losses")
-    print(f"\n  [1]  LIVE trading (real orders on your account)")
-    print(f"  [2]  Paper with real prices (no orders)")
-    print(f"  [3]  Paper yfinance (no Tastytrade needed)")
-    print(f"  [4]  Paper -- Combined v2 signal (NEW, validation only -- "
-          f"see combined_signal.py)")
-    print(f"  [5]  Paper -- Momentum signal, weekly options (NEW, validation "
-          f"only -- see momentum_signal.py)")
+          f"stop after {MAX_LOSSES} losses | "
+          f"${WEEKLY_PROFIT_CAP:,.0f}/week cap")
+    print(f"\n  [5]  Paper -- Momentum signal, weekly options (validated "
+          f"on 6 real weeks -- see momentum_signal.py)")
     print(f"  [0]  Exit")
     print()
 
     choice = input("  Choice: ").strip()
 
-    if choice == "1":
-        print(f"\n  {R}WARNING: Real orders will be placed{X}")
-        print(f"  {R}Real money at risk{X}")
-        confirm = input("  Type YES to confirm: ").strip().upper()
-        if confirm == "YES":
-            try:
-                asyncio.run(main_async(paper_mode=False))
-            except KeyboardInterrupt:
-                print("\n  Stopped")
-        else:
-            print("  Cancelled")
-
-    elif choice == "2":
-        print(f"\n  Paper mode -- real prices, no orders")
-        try:
-            asyncio.run(main_async(paper_mode=True))
-        except KeyboardInterrupt:
-            print("\n  Stopped")
-
-    elif choice == "3":
-        global PAPER_MODE
-        PAPER_MODE = True
-        scalper    = Scalper()
-        try:
-            scalper.run_paper_yfinance()
-        except KeyboardInterrupt:
-            print("\n  Stopped")
-            scalper.save_log()
-            print(f"\n  Day P&L: ${scalper.stats.pnl:+.2f}")
-            print(f"  Trades:  {scalper.stats.trades} "
-                  f"(W:{scalper.stats.wins} L:{scalper.stats.losses})")
-
-    elif choice == "4":
-        if not COMBINED_SIGNAL_AVAILABLE:
-            print(f"  {R}combined_signal.py not found -- can't run this mode{X}")
-            return
-        PAPER_MODE = True
-        scalper = Scalper(log_prefix="scalper_v2")
-        try:
-            scalper.run_paper_combined_v2()
-        except KeyboardInterrupt:
-            print("\n  Stopped")
-            scalper.save_log()
-            print(f"\n  Day P&L: ${scalper.stats.pnl:+.2f}")
-            print(f"  Trades:  {scalper.stats.trades} "
-                  f"(W:{scalper.stats.wins} L:{scalper.stats.losses})")
-            print(f"\n  Logged to scalper_v2_{date.today()}.xlsx for review "
-                  f"-- this signal needs 30+ real trades before it's "
-                  f"validated, see today's backtest discussion.")
-
-    elif choice == "5":
+    if choice == "5":
         if not MOMENTUM_SIGNAL_AVAILABLE:
             print(f"  {R}momentum_signal.py not found -- can't run this mode{X}")
             return
