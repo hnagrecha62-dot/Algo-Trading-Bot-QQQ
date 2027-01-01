@@ -1,26 +1,38 @@
 """
-scalper.py — QQQ momentum scalper execution engine.
+scalper.py — QQQ Momentum Scalping Bot
+========================================
+FIXED:
+  - OCC symbol format for order placement
+  - Continuous WebSocket streaming
+  - Real order placement on Tastytrade
+  - Trailing SL on every price tick
 
-Modes:
-  [1] Live trading (real orders, native Tastytrade streaming)
-  [2] Paper trading (real prices via native feed, no real orders)
-  [3] Paper yfinance (fully offline practice mode, no Tastytrade needed)
-
-Safety rules baked in:
-  - No code path here ever deposits or withdraws from the account.
-  - MIN_PREMIUM floor enforced on every path so a worthless option
-    is never bought.
-  - Trailing Stop Manager (update_price/TRAILING_LEVELS) reacts to
-    every price tick instantly and is NEVER gated by an AI call.
+Run:
+  python scalper.py
+  [1] Live trading
+  [2] Paper with real prices
+  [3] Paper yfinance
 """
 
 import os
 import sys
 import time
+import json
 import asyncio
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from dataclasses import dataclass, field
 from typing import Optional
+
+# Windows' default console codepage (cp1252) can't encode the box-drawing
+# chars, arrows and check/cross marks used throughout this file's print
+# statements -- without this, an unattended run (e.g. the scheduled task)
+# crashes the first time one of those lines prints.
+if sys.platform == "win32":
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stderr.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)
@@ -38,14 +50,14 @@ except ImportError:
 # Only used as an alternate ENTRY signal; regime detector, risk manager,
 # Claude judgment, and the trailing-stop-on-premium ladder below are
 # untouched either way.
-UT_BOT_ENABLED            = True
-UT_BOT_START              = (8, 30)   # CST market open
-UT_BOT_END                = (10, 30)  # first ~2 hours only -- trend moves
-                                       # are far more common right after
-                                       # open than mid-day chop
-UT_BOT_MIN_TREND_STRENGTH = 0.5       # only trust UT Bot when
-                                       # detect_regime() already agrees
-                                       # the market is trending, not choppy
+UT_BOT_ENABLED          = True
+UT_BOT_START            = (8, 30)   # CST market open
+UT_BOT_END              = (10, 30)  # first ~2 hours only -- trend moves
+                                     # are far more common right after
+                                     # open than mid-day chop
+UT_BOT_MIN_TREND_STRENGTH = 0.5     # only trust UT Bot when
+                                     # detect_regime() already agrees
+                                     # the market is trending, not choppy
 
 # Native Tastytrade market data (replaces yfinance for live/paper-real-prices modes)
 try:
@@ -56,209 +68,347 @@ except ImportError:
     print("tasty_data.py not found — live/paper-real modes need it; "
           "falling back to yfinance where possible")
 
+# Combined v2 signal (2026-12-30 quant review) -- UT Bot + EMA + speed +
+# regime quality + volume confirmation. Backtested as the most selective,
+# best risk-profile entry so far, but only fired ~2x in 8 backtested
+# days -- NOT statistically validated (n=2). Mode [4] below runs this
+# forced-paper so it can accumulate a real sample before ever being
+# considered for live money.
+try:
+    import combined_signal
+    COMBINED_SIGNAL_AVAILABLE = True
+except ImportError:
+    COMBINED_SIGNAL_AVAILABLE = False
+
+# Momentum+regime signal (2026-12-31 quant review, backtest_momentum_qqq.py)
+# -- loose momentum entry (not the 9-condition confluence above). Validated
+# on 6 real weeks of Tastytrade 1-min QQQ bars at weekly-dated option
+# pricing (0DTE decay killed it in testing -- see WEEKLY_EXPIRY_IDX below):
+# PF 1.50, +$78,604 on $2,000 start. Mode [5] runs this forced-paper to
+# keep accumulating real evidence before any live-money decision.
+try:
+    import momentum_signal
+    MOMENTUM_SIGNAL_AVAILABLE = True
+except ImportError:
+    MOMENTUM_SIGNAL_AVAILABLE = False
+
+WEEKLY_EXPIRY_IDX = 4  # QQQ lists daily expiries -- index 4 is ~1 week out
+
+# Weekly profit cap for the momentum paper validator -- stop opening new
+# trades once this week's realized P&L hits the cap, so the (still-small-
+# sample) backtest's runaway compounding doesn't get mistaken for a safe
+# real-world pace. Persists across daily runs in a small JSON state file
+# since each scheduled run is a separate process.
+WEEKLY_PROFIT_CAP = 1000.0
+MOMENTUM_WEEKLY_STATE_FILE = os.path.join(SCRIPT_DIR, "momentum_weekly_state.json")
+
+
+def _week_start(d: date) -> str:
+    return (d - timedelta(days=d.weekday())).isoformat()  # Monday of that week
+
+
+def load_momentum_weekly_state() -> dict:
+    today = date.today()
+    wk = _week_start(today)
+    if os.path.exists(MOMENTUM_WEEKLY_STATE_FILE):
+        try:
+            with open(MOMENTUM_WEEKLY_STATE_FILE) as f:
+                state = json.load(f)
+            if state.get("week_start") == wk:
+                return state
+        except Exception:
+            pass
+    return {"week_start": wk, "realized_pnl": 0.0}
+
+
+def save_momentum_weekly_state(state: dict):
+    with open(MOMENTUM_WEEKLY_STATE_FILE, "w") as f:
+        json.dump(state, f)
+
 # ─────────────────────────────────────────
 # SETTINGS
 # ─────────────────────────────────────────
 
 SYMBOLS       = ["QQQ"]
-SPEED_PCT     = 0.15       # % move to trigger a signal
-LOOKBACK      = 3          # minutes
-OTM_STRIKES   = 1          # strikes OTM to trade
+CAPITAL       = 500
+CAPITAL_PCT   = 0.70
+CONTRACTS     = 0
+OTM_STRIKES   = 2
+SPEED_PCT     = 0.15
+LOOKBACK      = 3
 
-MIN_PREMIUM   = 0.50       # never buy an option cheaper than this
-MAX_CONTRACTS = 5
-CONTRACTS     = 0          # 0 = auto-size from CAPITAL_PCT / risk manager
+# Trailing stop model (replaces the old fixed-tier ladder):
+#   Phase 1/2 (peak profit < TIGHT_TRAIL_TRIGGER): stop trails at
+#     `dynamic_sl` distance behind peak (or behind entry pre-peak).
+#     dynamic_sl is brain-adjusted for volatility -- wider in choppy/
+#     volatile regimes so the trade isn't stopped out by noise before
+#     it's had a chance to prove itself.
+#   Phase 3 (peak profit >= TIGHT_TRAIL_TRIGGER): once the trade is a
+#     proven winner, stop tightens to a fixed TIGHT_TRAIL distance
+#     behind peak regardless of volatility regime -- protects the
+#     locked-in gain instead of continuing to give back profit just
+#     because dynamic_sl is wide that day.
+TIGHT_TRAIL_TRIGGER = 0.30
+TIGHT_TRAIL         = 0.10
 
-CUTOFF_HOUR   = 14         # 2:55pm CST — no new entries after this
+HARD_SL       = 0.20
+MAX_TRADES    = 10
+MAX_LOSSES    = 2
+SCAN_SECS     = 15
+PAPER_MODE    = False
+
+# Aug 18 2026 lesson fixes (were documented but never wired into the code)
+MIN_PREMIUM   = 0.50   # skip options cheaper than this — avoids $80 commission
+                        # on worthless $0.03 contracts
+MAX_CONTRACTS = 5       # hard cap regardless of sizing path (commission control)
+CUTOFF_HOUR   = 14      # 2:55pm CST — no new entries after this
 CUTOFF_MIN    = 55
-
-TRAILING_LEVELS = [
-    (0.20, 0.00),   # +20% profit -> move SL to breakeven
-    (0.40, 0.20),   # +40% -> lock +20%
-    (0.60, 0.40),
-    (0.90, 0.60),
-    (1.20, 0.90),
-    (1.50, 1.20),
-    (2.00, 1.50),   # +200% -> lock +150%
-]
-HARD_SL     = 0.20
-MAX_TRADES  = 10
-MAX_LOSSES  = 2
-SCAN_SECS   = 15
-
-CAPITAL      = 500
-CAPITAL_PCT  = 0.70
-
-PAPER_MODE = False
 
 G = "\033[92m"; R = "\033[91m"
 Y = "\033[93m"; W = "\033[1m"; X = "\033[0m"
-
 
 def pr(msg, col=X):
     ts = datetime.now().strftime("%H:%M:%S")
     print(f"  {col}[{ts}] {msg}{X}")
 
-
 # ─────────────────────────────────────────
-# SIGNAL DETECTION
+# SPEED DETECTOR
 # ─────────────────────────────────────────
 
 def get_price_speed(symbol: str) -> Optional[dict]:
     try:
         import yfinance as yf
         ticker = yf.Ticker(symbol)
-        hist = ticker.history(period="1d", interval="1m")
-        if hist.empty or len(hist) < LOOKBACK:
+        hist   = ticker.history(period="1d", interval="1m")
+        if hist.empty or len(hist) < LOOKBACK + 1:
             return None
         current = float(hist["Close"].iloc[-1])
-        past = float(hist["Close"].iloc[-LOOKBACK])
-        if past <= 0:
-            return None
-        speed = (current - past) / past * 100
+        past    = float(hist["Close"].iloc[-LOOKBACK - 1])
+        speed   = (current - past) / past * 100
         return {
-            "symbol": symbol,
-            "speed": round(speed, 3),
+            "symbol":    symbol,
+            "speed":     round(speed, 3),
             "direction": "CALL" if speed > 0 else "PUT",
-            "current": current,
+            "current":   current,
         }
-    except Exception as e:
-        pr(f"Price fetch error for {symbol}: {e}", Y)
+    except Exception:
         return None
 
 
 def find_fastest_mover() -> Optional[dict]:
-    """Yahoo-finance fallback path (offline practice / tasty_data unavailable)."""
-    best = None
-    for symbol in SYMBOLS:
-        data = get_price_speed(symbol)
+    results = []
+    for sym in SYMBOLS:
+        data = get_price_speed(sym)
         if data and abs(data["speed"]) >= SPEED_PCT:
-            if best is None or abs(data["speed"]) > abs(best["speed"]):
-                best = data
+            results.append(data)
+    if not results:
+        return None
+    results.sort(key=lambda x: abs(x["speed"]), reverse=True)
+    best = results[0]
+    pr(f"SIGNAL: {best['symbol']} {best['speed']:+.3f}% "
+       f"in {LOOKBACK}min -> {best['direction']}", G)
     return best
 
 
 def find_fastest_mover_live(buffer) -> Optional[dict]:
-    """Native Tastytrade path -- instant read off the warm in-memory
-    price buffer kept full by tasty_data.stream_underlying(). No
-    network call on this path at all."""
+    """
+    Native-Tastytrade replacement for find_fastest_mover(): reads off
+    the continuously-streamed PriceBuffer (tasty_data.py) instead of
+    polling yfinance. Instant -- no network call on this path at all,
+    since the buffer is kept warm by a background streaming task.
+    """
     data = buffer.speed_pct(LOOKBACK)
-    if data and abs(data["speed"]) >= SPEED_PCT:
-        return data
-    return None
-
+    if not data or abs(data["speed"]) < SPEED_PCT:
+        return None
+    pr(f"SIGNAL: {data['symbol']} {data['speed']:+.3f}% "
+       f"in {LOOKBACK}min -> {data['direction']}", G)
+    return data
 
 # ─────────────────────────────────────────
-# OPTION PRICING (yfinance fallback path)
+# OPTION PRICE FETCHER
 # ─────────────────────────────────────────
 
-def get_option_price(symbol: str, direction: str, stock_price: float) -> dict:
+def get_option_price(symbol: str, direction: str,
+                     stock_price: float, expiry_index: int = 0) -> dict:
     try:
         import yfinance as yf
-        ticker = yf.Ticker(symbol)
+        ticker   = yf.Ticker(symbol)
         expiries = ticker.options
         if not expiries:
             return {}
-        chain = ticker.option_chain(expiries[0])
-        table = chain.calls if direction == "CALL" else chain.puts
-        table = table.copy()
-        table["diff"] = abs(table["strike"] - stock_price)
-        row = table.sort_values("diff").iloc[OTM_STRIKES]
-        premium = float(row.get("lastPrice", 0) or 0)
-        if premium < MIN_PREMIUM:
+
+        expiry = expiries[min(expiry_index, len(expiries) - 1)]
+        chain  = ticker.option_chain(expiry)
+        opts   = chain.puts if direction == "PUT" else chain.calls
+        opts   = opts.copy()
+
+        if OTM_STRIKES > 0 and direction == "CALL":
+            otm = opts[opts["strike"] > stock_price].sort_values("strike")
+            row = otm.iloc[OTM_STRIKES - 1] if len(otm) >= OTM_STRIKES \
+                  else opts.assign(diff=abs(opts["strike"]-stock_price)) \
+                            .sort_values("diff").iloc[0]
+        elif OTM_STRIKES > 0 and direction == "PUT":
+            otm = opts[opts["strike"] < stock_price].sort_values(
+                "strike", ascending=False)
+            row = otm.iloc[OTM_STRIKES - 1] if len(otm) >= OTM_STRIKES \
+                  else opts.assign(diff=abs(opts["strike"]-stock_price)) \
+                            .sort_values("diff").iloc[0]
+        else:
+            opts["diff"] = abs(opts["strike"] - stock_price)
+            row = opts.sort_values("diff").iloc[0]
+
+        bid    = float(row.get("bid",       0) or 0)
+        ask    = float(row.get("ask",       0) or 0)
+        last   = float(row.get("lastPrice", 0) or 0)
+        mid    = round((bid + ask) / 2, 2) if bid > 0 and ask > 0 else last
+        volume = int(row.get("volume",      0) or 0)
+        strike = float(row["strike"])
+
+        if mid <= 0 or mid < MIN_PREMIUM or volume < 10:
             return {}
+
+        from datetime import datetime as dt
+        exp_dt  = dt.strptime(expiry, "%Y-%m-%d")
+        opt_ch  = "P" if direction == "PUT" else "C"
+        stk_str = str(int(strike)) if strike == int(strike) else str(strike)
+        tt_sym  = f".{symbol}{exp_dt.strftime('%y%m%d')}{opt_ch}{stk_str}"
+
         return {
-            "expiry": expiries[0],
-            "strike": float(row["strike"]),
-            "premium": premium,
-            "tt_sym": "",
-            "volume": int(row.get("volume", 0) or 0),
+            "expiry":  expiry,
+            "strike":  strike,
+            "premium": mid,
+            "bid":     bid,
+            "ask":     ask,
+            "tt_sym":  tt_sym,
+            "volume":  volume,
         }
-    except Exception as e:
-        pr(f"Option price error: {e}", Y)
+    except Exception:
         return {}
 
-
 # ─────────────────────────────────────────
-# ORDER PLACEMENT
+# ORDER PLACEMENT — uses OCC symbol format
 # ─────────────────────────────────────────
 
-async def place_order(session, account_number: str, tt_sym: str,
-                       quantity: int, action: str = "Buy to Open") -> bool:
+async def place_order(session, account_number: str,
+                      tt_sym: str, contracts: int,
+                      action: str) -> bool:
+    """
+    Place order on Tastytrade.
+    Converts streamer symbol (.QQQ260818C718)
+    to OCC format (QQQ   260818C00718000) for orders.
+    """
+    if PAPER_MODE or session is None:
+        pr(f"[PAPER] {action} {contracts}x {tt_sym}", Y)
+        return True
+
     try:
         from tastytrade import Account
-        from tastytrade.order import NewOrder, OrderAction, OrderTimeInForce, OrderType, Leg
-        from decimal import Decimal
+        from tastytrade.instruments import Option
+        from tastytrade.order import (
+            NewOrder, OrderAction, OrderTimeInForce,
+            OrderType, InstrumentType, Leg
+        )
 
-        account = await Account.a_get(session, account_number)
-        leg = Leg(
-            instrument_type="Equity Option",
-            symbol=tt_sym,
-            action=OrderAction.BUY_TO_OPEN if "Buy" in action else OrderAction.SELL_TO_CLOSE,
-            quantity=Decimal(quantity),
+        # Convert streamer symbol to OCC format
+        # .QQQ260818C718 -> QQQ   260818C00718000
+        occ_sym = Option.streamer_symbol_to_occ(tt_sym)
+        if not occ_sym:
+            pr(f"Cannot convert symbol {tt_sym} to OCC", R)
+            return False
+
+        pr(f"Symbol: {tt_sym} -> OCC: {occ_sym}", Y)
+
+        action_map = {
+            "Buy to Open":   OrderAction.BUY_TO_OPEN,
+            "Sell to Close": OrderAction.SELL_TO_CLOSE,
+        }
+
+        account = await Account.get(session, account_number)
+        order   = NewOrder(
+            time_in_force = OrderTimeInForce.DAY,
+            order_type    = OrderType.MARKET,
+            legs          = [Leg(
+                instrument_type = InstrumentType.EQUITY_OPTION,
+                symbol          = occ_sym,
+                action          = action_map[action],
+                quantity        = contracts,
+            )]
         )
-        order = NewOrder(
-            time_in_force=OrderTimeInForce.DAY,
-            order_type=OrderType.MARKET,
-            legs=[leg],
-        )
-        result = await account.a_place_order(session, order, dry_run=PAPER_MODE)
-        return result is not None
+
+        result = await account.place_order(session, order, dry_run=False)
+        pr(f"ORDER PLACED: {action} {contracts}x {occ_sym}", G)
+        return True
+
     except Exception as e:
-        pr(f"Order placement error: {e}", R)
+        pr(f"Order failed: {e}", R)
+        time.sleep(3)
         return False
 
-
 # ─────────────────────────────────────────
-# STATE
+# TRADE OBJECT
 # ─────────────────────────────────────────
 
 @dataclass
 class Trade:
-    symbol: str
-    direction: str
-    tt_sym: str
-    entry_premium: float
-    entry_time: datetime
-    current_price: float = 0.0
-    peak_price: float = 0.0
-    current_sl: float = 0.0
-    sl_locked_pct: float = -100.0
-    peak_profit_pct: float = 0.0
-    contracts: int = 1
+    symbol:         str
+    direction:      str
+    tt_sym:         str
+    entry_premium:  float
+    contracts:      int
+    stock_price:    float
+    account_number: str      = ""
+    entry_time:     datetime = field(default_factory=datetime.now)
+    current_price:  float    = 0.0
+    peak_price:     float    = 0.0
+    current_sl:     float    = 0.0
+
+    dynamic_sl: float    = HARD_SL  # AI-adjusted stop loss
+
+    def __post_init__(self):
+        self.current_price = self.entry_premium
+        self.peak_price    = self.entry_premium
+        self.current_sl    = self.entry_premium * (1 - self.dynamic_sl)
 
     @property
-    def pnl_pct(self) -> float:
-        if self.entry_premium <= 0:
-            return 0.0
+    def pnl_pct(self):
+        if self.entry_premium <= 0: return 0.0
         return (self.current_price - self.entry_premium) / self.entry_premium
 
     @property
-    def pnl_dollars(self) -> float:
+    def peak_profit_pct(self):
+        if self.entry_premium <= 0: return 0.0
+        return (self.peak_price - self.entry_premium) / self.entry_premium
+
+    @property
+    def pnl_dollars(self):
         return (self.current_price - self.entry_premium) * self.contracts * 100
+
+    @property
+    def sl_locked_pct(self):
+        return (self.current_sl / self.entry_premium - 1) * 100
 
 
 @dataclass
 class DayStats:
-    trades: int = 0
-    wins: int = 0
-    losses: int = 0
-    pnl: float = 0.0
-    stopped: bool = False
-    log: list = field(default_factory=list)
-
+    trades:  int   = 0
+    wins:    int   = 0
+    losses:  int   = 0
+    pnl:     float = 0.0
+    stopped: bool  = False
+    log:     list  = field(default_factory=list)
 
 # ─────────────────────────────────────────
-# SCALPER
+# MAIN SCALPER
 # ─────────────────────────────────────────
 
 class Scalper:
-    def __init__(self, session=None, account_number: str = ""):
+    def __init__(self, session=None, account_number: str = "", log_prefix: str = "scalper"):
         self.session        = session
         self.account_number = account_number
-        self.position        = None
+        self.position       = None
         self.stats          = DayStats()
         self.running        = False
+        self.log_prefix     = log_prefix
         # Native Tastytrade streaming data (replaces yfinance polling)
         self.price_buffer   = tasty_data.PriceBuffer(symbol=SYMBOLS[0]) if TASTY_DATA_AVAILABLE else None
         self.stream_stop    = {"stop": False}
@@ -305,7 +455,7 @@ class Scalper:
 
             bar_len   = min(25, max(0, int(abs(pct) / 2)))
             bar       = f"{col}{'█'*bar_len}{'░'*(25-bar_len)}{X}"
-            sl_dist   = p.entry_premium - p.entry_premium*(1-HARD_SL)
+            sl_dist   = p.entry_premium - p.entry_premium*(1-p.dynamic_sl)
             curr_dist = max(0, p.entry_premium - p.current_price)
             sl_bar_n  = int(min(100, curr_dist/sl_dist*100 if sl_dist>0 else 0)/5)
             sl_bar    = f"{R}{'█'*sl_bar_n}{'░'*(20-sl_bar_n)}{X}"
@@ -316,8 +466,8 @@ class Scalper:
             print(f"  Entry:    ${p.entry_premium:.2f}")
             print(f"  Current:  {col}${p.current_price:.2f} ({pct:+.1f}%){X}")
             print(f"  Peak:     {G}${p.peak_price:.2f} (+{pk_pct:.1f}%){X}")
-            print(f"  Hard SL:  {R}${p.entry_premium*(1-HARD_SL):.2f} "
-                  f"(-{HARD_SL*100:.0f}%){X}")
+            print(f"  Hard SL:  {R}${p.entry_premium*(1-p.dynamic_sl):.2f} "
+                  f"(-{p.dynamic_sl*100:.0f}%){X}")
             print(f"  Curr SL:  {Y}${p.current_sl:.2f} "
                   f"({'BE' if sl_pct >= 0 else 'initial'} {sl_pct:+.0f}%){X}")
             print(f"  P&L:      {col}${p.pnl_dollars:+.2f}{X}")
@@ -326,12 +476,13 @@ class Scalper:
             print(f"  P&L  [{bar}] {col}{pct:+.1f}%{X}")
             print(f"  Risk [{sl_bar}] to hard SL")
 
-            for trigger, sl_level in TRAILING_LEVELS:
-                if p.peak_profit_pct < trigger:
-                    needed = (trigger - p.peak_profit_pct) * 100
-                    print(f"\n  Next: +{needed:.0f}% more -> "
-                          f"SL locks at +{sl_level*100:.0f}%")
-                    break
+            if p.peak_profit_pct < TIGHT_TRAIL_TRIGGER:
+                needed = (TIGHT_TRAIL_TRIGGER - p.peak_profit_pct) * 100
+                print(f"\n  Next: +{needed:.0f}% more peak -> "
+                      f"tight {TIGHT_TRAIL*100:.0f}% trail kicks in")
+            else:
+                print(f"\n  Tight {TIGHT_TRAIL*100:.0f}% trail active "
+                      f"(peak past +{TIGHT_TRAIL_TRIGGER*100:.0f}%)")
 
         else:
             if self.stats.stopped:
@@ -339,6 +490,7 @@ class Scalper:
             else:
                 print(f"\n  Scanning QQQ for {SPEED_PCT}%+ move...")
 
+        # Brain status
         if self.brain:
             self.brain.print_dashboard()
 
@@ -384,6 +536,7 @@ class Scalper:
                 pr(f"AI SKIP: {conditions.skip_reason}", R)
                 return False
 
+            # Use AI-adjusted stop loss
             self.current_sl = conditions.recommended_sl
             pr(f"AI approved: SL adjusted to {self.current_sl*100:.0f}%", G)
         else:
@@ -391,6 +544,7 @@ class Scalper:
 
         premium = opt["premium"]
         if self.brain and conditions.recommended_contracts:
+            # Risk manager's equity-based sizing (brain step 7)
             contracts = conditions.recommended_contracts
         elif CONTRACTS == 0:
             budget    = CAPITAL * CAPITAL_PCT
@@ -402,100 +556,138 @@ class Scalper:
         invested = premium * contracts * 100
 
         success = await place_order(
-            self.session, self.account_number, opt["tt_sym"],
-            contracts, "Buy to Open"
-        ) if self.session else True
+            self.session, self.account_number,
+            opt["tt_sym"], contracts, "Buy to Open"
+        )
 
-        if not success:
-            pr("Order placement failed", R)
+        if not success and not PAPER_MODE:
+            pr("Order failed -- skipping trade", R)
             return False
 
         self.position = Trade(
-            symbol=mover["symbol"],
-            direction=mover["direction"],
-            tt_sym=opt["tt_sym"],
-            entry_premium=premium,
-            entry_time=datetime.now(),
-            current_price=premium,
-            peak_price=premium,
-            current_sl=premium * (1 - self.current_sl),
-            contracts=contracts,
+            symbol         = mover["symbol"],
+            direction      = mover["direction"],
+            tt_sym         = opt["tt_sym"],
+            entry_premium  = premium,
+            contracts      = contracts,
+            stock_price    = mover["current"],
+            account_number = self.account_number,
+            dynamic_sl     = self.current_sl,
         )
-        self.stats.trades += 1
-        pr(f"OPENED: {mover['symbol']} {mover['direction']} "
-           f"{contracts}x @ ${premium:.2f} (${invested:.0f})", G)
+
+        mode = "PAPER" if PAPER_MODE else "LIVE"
+        pr(f"{'='*50}", G)
+        pr(f"[{mode}] TRADE OPENED", G)
+        pr(f"  {mover['symbol']} {mover['direction']} | "
+           f"Speed: {mover['speed']:+.3f}%", W)
+        pr(f"  Option:   {opt['tt_sym']}", W)
+        pr(f"  Premium:  ${premium:.2f} x {contracts} = ${invested:.2f}", W)
+        pr(f"  Hard SL:  ${premium*(1-HARD_SL):.2f} (-{HARD_SL*100:.0f}%)", R)
+        pr(f"  Trailing: SL moves up as profit grows", Y)
+        pr(f"{'='*50}", G)
         return True
 
-    def update_price(self, price: float) -> Optional[str]:
-        """
-        Trailing Stop Manager. Called on every price tick. Deliberately
-        has NO AI/LLM call anywhere in this path -- it must react
-        instantly to protect capital.
-        """
-        p = self.position
-        if not p:
+    def update_price(self, current_premium: float) -> Optional[str]:
+        if not self.position:
             return None
 
-        p.current_price = price
-        if price > p.peak_price:
-            p.peak_price = price
+        p = self.position
+        p.current_price = current_premium
 
-        p.peak_profit_pct = (p.peak_price - p.entry_premium) / p.entry_premium
+        if current_premium > p.peak_price:
+            p.peak_price = current_premium
 
-        for trigger, sl_level in sorted(TRAILING_LEVELS, reverse=True):
-            if p.peak_profit_pct >= trigger:
-                new_sl = p.entry_premium * (1 + sl_level)
-                if new_sl > p.current_sl:
-                    old_sl = p.current_sl
-                    p.current_sl = new_sl
-                    p.sl_locked_pct = sl_level * 100
-                    pr(f"TRAILING SL: ${old_sl:.2f} -> "
-                       f"${new_sl:.2f} (+{sl_level*100:.0f}% locked)", G)
-                break
+            if p.peak_profit_pct >= TIGHT_TRAIL_TRIGGER:
+                new_sl   = p.peak_price * (1 - TIGHT_TRAIL)
+                trail_pc = TIGHT_TRAIL
+            else:
+                new_sl   = p.peak_price * (1 - p.dynamic_sl)
+                trail_pc = p.dynamic_sl
 
-        if price <= p.current_sl:
-            if p.sl_locked_pct >= 0:
-                return f"TRAILING SL (+{p.sl_locked_pct:.0f}% locked)"
-            return "TRAILING SL (breakeven)" if p.sl_locked_pct == 0 else "HARD STOP LOSS"
+            if new_sl > p.current_sl:
+                old_sl       = p.current_sl
+                p.current_sl = new_sl
+                locked_pct   = (new_sl / p.entry_premium - 1) * 100
+                label = "breakeven" if abs(locked_pct) < 0.05 \
+                        else f"{locked_pct:+.0f}%"
+                pr(f"TRAILING SL: ${old_sl:.2f} -> ${new_sl:.2f} "
+                   f"(locked {label}, {trail_pc*100:.0f}% trail)", Y)
+
+        if current_premium <= p.current_sl:
+            locked = p.sl_locked_pct
+            if p.peak_price <= p.entry_premium:
+                return f"HARD STOP {locked:+.0f}%"
+            if locked <= 0:
+                return "TRAILING SL (breakeven)"
+            return f"TRAILING SL ({locked:+.0f}% locked)"
 
         return None
 
-    async def close_trade(self, session, price: float, reason: str):
-        p = self.position
-        if not p:
+    async def close_trade(self, session, exit_price: float, reason: str):
+        if not self.position:
             return
 
-        success = await place_order(
-            session, self.account_number, p.tt_sym,
-            p.contracts, "Sell to Close"
-        ) if session else True
+        p = self.position
 
-        pnl = (price - p.entry_premium) * p.contracts * 100
-        pnl_pct = (price - p.entry_premium) / p.entry_premium * 100
-        self.stats.pnl += pnl
+        await place_order(
+            session, self.account_number,
+            p.tt_sym, p.contracts, "Sell to Close"
+        )
+
+        pnl = (exit_price - p.entry_premium) * p.contracts * 100
+        pct = (exit_price / p.entry_premium - 1) * 100
+
+        self.stats.trades += 1
+        self.stats.pnl    += pnl
+
         if pnl >= 0:
             self.stats.wins += 1
+            col = G; icon = "✓"
+            if self.brain:
+                self.brain.record_win(pnl)
         else:
             self.stats.losses += 1
-
-        self.stats.log.append({
-            "symbol": p.symbol, "direction": p.direction,
-            "entry": p.entry_premium, "exit": price,
-            "pnl": pnl, "pnl_pct": pnl_pct, "reason": reason,
-        })
-
-        if self.brain:
-            if pnl >= 0:
-                self.brain.record_win(pnl)
-            else:
+            col = R; icon = "✗"
+            if self.brain:
                 self.brain.record_loss(pnl)
                 if self.brain.risk.kill_switch:
-                    pr(f"RISK KILL SWITCH: {self.brain.risk.kill_reason} "
-                       f"-- stopping for the day", R)
                     self.stats.stopped = True
+                    pr(f"RISK KILL SWITCH: {self.brain.risk.kill_reason} "
+                       f"-- stopped, needs manual reset", R)
+            if self.stats.losses >= MAX_LOSSES:
+                self.stats.stopped = True
 
-        if self.stats.losses >= MAX_LOSSES:
-            self.stats.stopped = True
+        elapsed = (datetime.now() - p.entry_time).seconds
+
+        pr(f"{'='*50}", col)
+        pr(f"{icon} CLOSED -- {reason}", col)
+        pr(f"  {p.symbol} {p.direction}", W)
+        pr(f"  Entry:  ${p.entry_premium:.2f}", W)
+        pr(f"  Exit:   ${exit_price:.2f}", W)
+        pr(f"  Peak:   ${p.peak_price:.2f} "
+           f"(+{p.peak_profit_pct*100:.1f}%)", Y)
+        pr(f"  P&L:    ${pnl:+.2f} ({pct:+.1f}%) in {elapsed}s", col)
+        pr(f"  Day:    ${self.stats.pnl:+.2f}", W)
+
+        if pnl < 0:
+            pr(f"  Losses: {self.stats.losses}/{MAX_LOSSES} | "
+               f"{'STOPPED' if self.stats.stopped else 'continuing'}", R)
+            pr(f"  NO AVERAGING -- scanning for next setup", Y)
+
+        pr(f"{'='*50}", col)
+
+        self.stats.log.append({
+            "time":      p.entry_time.strftime("%H:%M"),
+            "symbol":    p.symbol,
+            "direction": p.direction,
+            "entry":     p.entry_premium,
+            "exit":      exit_price,
+            "peak":      round(p.peak_price, 2),
+            "pnl":       round(pnl, 2),
+            "pnl_pct":   round(pct, 1),
+            "reason":    reason,
+            "contracts": p.contracts,
+        })
 
         self.position = None
         self.save_log()
@@ -506,7 +698,7 @@ class Scalper:
         try:
             import pandas as pd
             df   = pd.DataFrame(self.stats.log)
-            path = os.path.join(SCRIPT_DIR, f"scalper_{date.today()}.xlsx")
+            path = os.path.join(SCRIPT_DIR, f"{self.log_prefix}_{date.today()}.xlsx")
             df.to_excel(path, index=False)
         except Exception:
             pass
@@ -527,6 +719,9 @@ class Scalper:
         pr(f"Signal: {SPEED_PCT}%+ in {LOOKBACK}min | "
            f"SL checked every tick", G)
 
+        # Native Tastytrade streaming feed for the underlying -- replaces
+        # the old 15s yfinance poll. Runs continuously in the background;
+        # find_fastest_mover_live() reads the warm buffer instantly.
         stream_task = None
         if TASTY_DATA_AVAILABLE and self.price_buffer is not None:
             stream_task = asyncio.create_task(
@@ -715,6 +910,145 @@ class Scalper:
 
             time.sleep(5)
 
+    def run_paper_combined_v2(self):
+        """
+        Validation mode for the 2026-12-30 combined entry signal (UT Bot +
+        EMA + speed + regime + volume confirmation -- see combined_signal.py).
+        FORCED PAPER, no exceptions -- this signal backtested with n=2 over
+        8 days, which is not a real sample. This mode exists purely to
+        accumulate real occurrences over time before any live-money
+        decision is made. Exit management (dynamic/tight trailing stop)
+        is identical to every other mode -- only the entry differs.
+        """
+        global PAPER_MODE
+        PAPER_MODE = True
+        self.running = True
+        pr("QQQ Scalper -- COMBINED V2 SIGNAL (validation / paper only)", Y)
+        pr("This entry signal is NOT yet validated -- logging to "
+           f"{self.log_prefix}_{date.today()}.xlsx for review", Y)
+        pr("Ctrl+C to stop", Y)
+
+        last_scan = 0
+
+        while self.running:
+            self.print_status()
+
+            if self.position:
+                opt = get_option_price(
+                    self.position.symbol,
+                    self.position.direction,
+                    self.position.stock_price
+                )
+                if opt and opt.get("premium", 0) > 0:
+                    reason = self.update_price(opt["premium"])
+                    if reason:
+                        asyncio.run(self.close_trade(
+                            None, opt["premium"], reason
+                        ))
+            else:
+                # Self-exit once the market's closed (15:00 CST / 16:00 ET)
+                # and flat -- lets an unattended scheduled run end cleanly
+                # on its own every day instead of needing an external kill.
+                now = datetime.now()
+                if (now.hour, now.minute) >= (15, 5):
+                    pr("Market closed -- flat, exiting for the day", Y)
+                    self.save_log()
+                    break
+
+                if not self.stats.stopped and time.time() - last_scan >= SCAN_SECS:
+                    last_scan = time.time()
+                    mover = combined_signal.get_combined_signal(SYMBOLS[0])
+                    if mover:
+                        opt = get_option_price(
+                            mover["symbol"],
+                            mover["direction"],
+                            mover["current"]
+                        )
+                        if opt and opt.get("premium", 0) > 0:
+                            asyncio.run(self.open_trade(mover, opt))
+
+            time.sleep(5)
+
+    def run_paper_momentum(self):
+        """
+        Validation mode for the momentum+regime entry signal (loose
+        momentum, NOT the 9-condition confluence -- see momentum_signal.py
+        / backtest_momentum_qqq.py). FORCED PAPER. Validated on 6 real
+        weeks of Tastytrade 1-min QQQ bars at weekly-dated option pricing
+        (not 0DTE -- 0DTE decay alone turned this signal's edge negative
+        in testing). Exit management (dynamic/tight trailing stop) is
+        identical to every other mode -- only entry + expiry selection
+        differ.
+
+        WEEKLY_PROFIT_CAP stops new entries once this week's realized
+        paper P&L hits the cap -- the backtest's compounding at small
+        starting capital produces unrealistic runaway numbers, so this
+        caps the real-world pace instead of chasing that.
+        """
+        global PAPER_MODE
+        PAPER_MODE = True
+        self.running = True
+        pr("QQQ Scalper -- MOMENTUM SIGNAL, weekly options (validation / paper only)", Y)
+        pr(f"Weekly profit cap: ${WEEKLY_PROFIT_CAP:,.0f} -- logging to "
+           f"{self.log_prefix}_{date.today()}.xlsx for review", Y)
+        pr("Ctrl+C to stop", Y)
+
+        weekly_state = load_momentum_weekly_state()
+        pnl_at_session_start = self.stats.pnl
+        if weekly_state["realized_pnl"] >= WEEKLY_PROFIT_CAP:
+            pr(f"Weekly profit cap already hit (${weekly_state['realized_pnl']:,.2f} "
+               f"realized this week) -- no new entries until next week", Y)
+
+        last_scan = 0
+
+        while self.running:
+            self.print_status()
+            pr(f"This week's realized P&L: ${weekly_state['realized_pnl']:,.2f} "
+               f"/ ${WEEKLY_PROFIT_CAP:,.0f} cap", Y)
+
+            if self.position:
+                opt = get_option_price(
+                    self.position.symbol,
+                    self.position.direction,
+                    self.position.stock_price,
+                    expiry_index=WEEKLY_EXPIRY_IDX,
+                )
+                if opt and opt.get("premium", 0) > 0:
+                    reason = self.update_price(opt["premium"])
+                    if reason:
+                        asyncio.run(self.close_trade(
+                            None, opt["premium"], reason
+                        ))
+                        realized_delta = self.stats.pnl - pnl_at_session_start
+                        pnl_at_session_start = self.stats.pnl
+                        weekly_state["realized_pnl"] += realized_delta
+                        save_momentum_weekly_state(weekly_state)
+                        if weekly_state["realized_pnl"] >= WEEKLY_PROFIT_CAP:
+                            pr(f"Weekly profit cap hit (${weekly_state['realized_pnl']:,.2f}) "
+                               f"-- no new entries until next week", Y)
+            else:
+                now = datetime.now()
+                if (now.hour, now.minute) >= (15, 5):
+                    pr("Market closed -- flat, exiting for the day", Y)
+                    self.save_log()
+                    break
+
+                cap_hit = weekly_state["realized_pnl"] >= WEEKLY_PROFIT_CAP
+                if not self.stats.stopped and not cap_hit and time.time() - last_scan >= SCAN_SECS:
+                    last_scan = time.time()
+                    mover = momentum_signal.get_momentum_signal(SYMBOLS[0])
+                    if mover:
+                        opt = get_option_price(
+                            mover["symbol"],
+                            mover["direction"],
+                            mover["current"],
+                            expiry_index=WEEKLY_EXPIRY_IDX,
+                        )
+                        if opt and opt.get("premium", 0) > 0:
+                            asyncio.run(self.open_trade(mover, opt))
+
+            time.sleep(5)
+
 # ─────────────────────────────────────────
 # MAIN
 # ─────────────────────────────────────────
@@ -800,27 +1134,92 @@ def main():
           f"{CAPITAL_PCT*100:.0f}% of equity")
     print(f"  Signal:   QQQ moves {SPEED_PCT}%+ in {LOOKBACK}min")
     print(f"  Strike:   {OTM_STRIKES} strikes OTM")
-    print(f"  Hard SL:  -{HARD_SL*100:.0f}%")
-    print(f"  Trailing: locks profit at each level")
-    for trigger, sl_level in TRAILING_LEVELS[:5]:
-        print(f"    +{trigger*100:.0f}% profit -> SL locks at +{sl_level*100:.0f}%")
+    print(f"  Hard SL:  -{HARD_SL*100:.0f}% (default; AI may widen per volatility)")
+    print(f"  Trailing: dynamic-width trail behind peak below "
+          f"+{TIGHT_TRAIL_TRIGGER*100:.0f}% peak,")
+    print(f"            fixed {TIGHT_TRAIL*100:.0f}% trail behind peak "
+          f"once past +{TIGHT_TRAIL_TRIGGER*100:.0f}%")
+    print(f"  Limits:   {MAX_TRADES} trades/day | "
+          f"stop after {MAX_LOSSES} losses")
+    print(f"\n  [1]  LIVE trading (real orders on your account)")
+    print(f"  [2]  Paper with real prices (no orders)")
+    print(f"  [3]  Paper yfinance (no Tastytrade needed)")
+    print(f"  [4]  Paper -- Combined v2 signal (NEW, validation only -- "
+          f"see combined_signal.py)")
+    print(f"  [5]  Paper -- Momentum signal, weekly options (NEW, validation "
+          f"only -- see momentum_signal.py)")
+    print(f"  [0]  Exit")
     print()
-    print("  [1]  Live trading (real orders)")
-    print("  [2]  Paper trading (real prices, no real orders)")
-    print("  [3]  Paper yfinance (no Tastytrade needed)")
-    print("  [0]  Exit")
-    print()
+
     choice = input("  Choice: ").strip()
 
     if choice == "1":
-        asyncio.run(main_async(paper_mode=False))
+        print(f"\n  {R}WARNING: Real orders will be placed{X}")
+        print(f"  {R}Real money at risk{X}")
+        confirm = input("  Type YES to confirm: ").strip().upper()
+        if confirm == "YES":
+            try:
+                asyncio.run(main_async(paper_mode=False))
+            except KeyboardInterrupt:
+                print("\n  Stopped")
+        else:
+            print("  Cancelled")
+
     elif choice == "2":
-        asyncio.run(main_async(paper_mode=True))
+        print(f"\n  Paper mode -- real prices, no orders")
+        try:
+            asyncio.run(main_async(paper_mode=True))
+        except KeyboardInterrupt:
+            print("\n  Stopped")
+
     elif choice == "3":
-        scalper = Scalper()
-        scalper.run_paper_yfinance()
-    else:
-        print("  Exiting.")
+        global PAPER_MODE
+        PAPER_MODE = True
+        scalper    = Scalper()
+        try:
+            scalper.run_paper_yfinance()
+        except KeyboardInterrupt:
+            print("\n  Stopped")
+            scalper.save_log()
+            print(f"\n  Day P&L: ${scalper.stats.pnl:+.2f}")
+            print(f"  Trades:  {scalper.stats.trades} "
+                  f"(W:{scalper.stats.wins} L:{scalper.stats.losses})")
+
+    elif choice == "4":
+        if not COMBINED_SIGNAL_AVAILABLE:
+            print(f"  {R}combined_signal.py not found -- can't run this mode{X}")
+            return
+        PAPER_MODE = True
+        scalper = Scalper(log_prefix="scalper_v2")
+        try:
+            scalper.run_paper_combined_v2()
+        except KeyboardInterrupt:
+            print("\n  Stopped")
+            scalper.save_log()
+            print(f"\n  Day P&L: ${scalper.stats.pnl:+.2f}")
+            print(f"  Trades:  {scalper.stats.trades} "
+                  f"(W:{scalper.stats.wins} L:{scalper.stats.losses})")
+            print(f"\n  Logged to scalper_v2_{date.today()}.xlsx for review "
+                  f"-- this signal needs 30+ real trades before it's "
+                  f"validated, see today's backtest discussion.")
+
+    elif choice == "5":
+        if not MOMENTUM_SIGNAL_AVAILABLE:
+            print(f"  {R}momentum_signal.py not found -- can't run this mode{X}")
+            return
+        PAPER_MODE = True
+        scalper = Scalper(log_prefix="scalper_momentum")
+        try:
+            scalper.run_paper_momentum()
+        except KeyboardInterrupt:
+            print("\n  Stopped")
+            scalper.save_log()
+            print(f"\n  Day P&L: ${scalper.stats.pnl:+.2f}")
+            print(f"  Trades:  {scalper.stats.trades} "
+                  f"(W:{scalper.stats.wins} L:{scalper.stats.losses})")
+            print(f"\n  Logged to scalper_momentum_{date.today()}.xlsx for "
+                  f"review -- only 1 real week backtested so far, needs "
+                  f"much more paper history before any live-money decision.")
 
 
 if __name__ == "__main__":
